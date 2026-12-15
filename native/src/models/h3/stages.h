@@ -89,6 +89,7 @@ struct Canvas {
   std::vector<float> latent;
   std::vector<float> mask;
   int t = 0, h = 0, w = 0;
+  int quiet_prefix_frames = 0;
   bool empty() const noexcept { return latent.empty(); }
 };
 struct RefModBlock {

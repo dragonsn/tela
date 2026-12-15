@@ -589,6 +589,22 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     } else {
       r.clean_audio.assign(audio_floats, 0.f);
       r.mask_audio.clear();
+      // Opt-in live continuation only. Avoid generating speech in the
+      // discarded video prefix. Audio latents run at 40 Hz, video at 24.
+      if (eff_audio == AudioMode::generate && e.canvas.quiet_prefix_frames > 0) {
+        const int ticks = (e.canvas.quiet_prefix_frames * 40 + 23) / 24;
+        const auto& quiet = e.sound.target;
+        if (ticks >= r.audio_t || ticks > quiet.steps ||
+            quiet.latent.size() != std::size_t(audio_in * audio_streams) * quiet.steps)
+          fail("pack: invalid audio prefix length");
+        r.mask_audio.assign(audio_floats, 1.f);
+        for (int c = 0; c < audio_in * audio_streams; ++c) {
+          const auto offset = std::size_t(c) * r.audio_t;
+          std::fill_n(r.mask_audio.begin() + offset, ticks, 0.f);
+          for (int i = 0; i < ticks; ++i)
+            r.clean_audio[offset + i] = r.audio_scale * quiet.latent[std::size_t(c) * quiet.steps + i];
+        }
+      }
     }
   }
   r.sigmas = (settings.denoise < 1.f - 1e-6f)

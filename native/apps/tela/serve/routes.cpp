@@ -577,6 +577,8 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->created_at = unix_now();
   rec->output_path = s.work_dir / (rec->id + ".mp4");
   rec->spec.out = rec->output_path.string();
+  if (req.get_header_value("X-H3-Tail") == "7")
+    rec->spec.tail_path = rec->spec.out + ".tail.safetensors";
 
   const auto reply = s.enqueue_video(rec);
   if (!reply) {
@@ -715,6 +717,14 @@ void serve_detail::ServerCore::register_routes() {
       if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/content")) {
         if (req.has_param("variant")) {
           const std::string v = ascii_lower(req.get_param_value("variant"));
+          if (v == "h3-tail") {
+            const std::string id(std::string_view(p).substr(11, p.size() - 19));
+            auto lookup = get_video_artifact(id);
+            if (lookup.file && lookup.file->latent_tail)
+              stream_artifact(res, lookup.file->latent_tail, "application/x-safetensors", id + ".safetensors");
+            else send_json(res, 404, openai_error(404, "tail unavailable"));
+            return;
+          }
           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
         }
         const std::string id(std::string_view(p).substr(11, p.size() - 19));

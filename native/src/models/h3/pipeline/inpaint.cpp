@@ -68,6 +68,21 @@ CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff)
     throw engine::ValidationError("inpaint: latent --canvas element count mismatch", "canvas");
   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
+  // Only opt-in canvases carry a prefix. No external pixel mask or RGB composite.
+  if (const auto it = st.metadata().find("h3_live_prefix_v1"); it != st.metadata().end()) {
+    const int keep = it->second == "7" ? 7 : it->second == "2" ? 2 : 0;
+    if (!keep || keep >= t) throw engine::ValidationError("invalid H3 prefix", "canvas");
+    next.encoded.mask.assign(count, 1.f);
+    for (int i = 0; i < model::latent_channels; ++i)
+      std::fill_n(next.encoded.mask.data() + i * t * h * w, keep * h * w, 0.f);
+    if (const auto quiet = st.metadata().find("h3_live_quiet_v1"); quiet != st.metadata().end()) {
+      if (keep != 7 || quiet->second != "22")
+        throw engine::ValidationError("invalid H3 audio prefix", "canvas");
+      next.encoded.quiet_prefix_frames = 22;
+    }
+    log("inpaint", std::format("h3_live_prefix_v1={} frozen_steps={} canvas_t={} frames={} quiet_prefix_frames={}",
+                               it->second, keep, t, next.frames, next.encoded.quiet_prefix_frames));
+  }
   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
   next.active = true;
   return next;

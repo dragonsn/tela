@@ -31,6 +31,7 @@ using Clock = std::chrono::steady_clock;
 struct ArtifactFile {
   std::filesystem::path path;
   std::uint64_t bytes = 0;
+  std::shared_ptr<ArtifactFile> latent_tail;
   ArtifactFile() = default;
   explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0) : path(std::move(p)), bytes(sz) {}
   ~ArtifactFile() noexcept {

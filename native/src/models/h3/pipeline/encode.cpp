@@ -338,6 +338,14 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   if (s.canvas.active || !s.refmod_blocks.empty()) {
     augmented = cond.source();
     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
+    if (augmented->canvas.quiet_prefix_frames && s.geometry.audio_t > 0 &&
+        s.eff_pack.audio_mode == engine::AudioMode::generate) {
+      // A zero latent decodes to noise. Encode actual silence, without
+      // adding a voice reference or changing the cached conditioning.
+      const std::vector<float> silence(32000, 0.f);
+      auto [latent, ticks] = codecs.encode_audio_ref(silence.data(), 32000, 1, 32000, model.arena, stream);
+      augmented->sound.target = {std::move(latent), ticks};
+    }
     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
     src_encoded = &*augmented;
   }

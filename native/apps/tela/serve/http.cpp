@@ -1,4 +1,5 @@
 #include "serve/internal.h"
+#include "core/safetensors.h"
 
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -160,6 +161,20 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   h3_output_spec ospec{};
   h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
+  if (!job.tail_path.empty()) {
+    constexpr int keep = 7;
+    const auto [fps, c, t, h, w, family] = ospec;
+    const size_t hw = size_t(h) * w;
+    if (!out.latent || c != 24 || t < keep || h <= 0 || w <= 0 ||
+        out.latent_floats != size_t(c) * t * hw)
+      throw std::runtime_error("H3 latent output missing or unexpected geometry");
+    std::vector<float> tail(c * keep * hw);
+    for (int i = 0; i < c; ++i)
+      std::copy_n(out.latent + ((i + 1) * t - keep) * hw, keep * hw, tail.data() + i * keep * hw);
+    const TensorView view{Dtype::f32, {c, keep, h, w},
+                          reinterpret_cast<const std::byte*>(tail.data()), tail.size() * sizeof(float)};
+    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}});
+  }
   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
   double dit_ms = 0.0;
   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
