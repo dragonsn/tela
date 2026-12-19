@@ -579,6 +579,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->spec.out = rec->output_path.string();
   if (req.get_header_value("X-H3-Tail") == "7")
     rec->spec.tail_path = rec->spec.out + ".tail.safetensors";
+  rec->early_tail = !rec->spec.tail_path.empty() && req.get_header_value("X-H3-Early-Tail") == "1";
   rec->spec.capture_anchor = req.get_header_value("X-H3-Anchor") == "capture";
 
   const auto reply = s.enqueue_video(rec);
@@ -720,7 +721,7 @@ void serve_detail::ServerCore::register_routes() {
           const std::string v = ascii_lower(req.get_param_value("variant"));
           if (v == "h3-tail") {
             const std::string id(std::string_view(p).substr(11, p.size() - 19));
-            auto lookup = get_video_artifact(id);
+            auto lookup = get_video_artifact(id, true);
             if (lookup.file && lookup.file->latent_tail)
               stream_artifact(res, lookup.file->latent_tail, "application/x-safetensors", id + ".safetensors");
             else send_json(res, 404, openai_error(404, "tail unavailable"));

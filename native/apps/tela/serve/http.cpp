@@ -181,7 +181,23 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     }
     write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}}, metadata);
   }
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+  const double fps = ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps);
+  if (serve_detail::deferred_writer && out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
+    auto owned = std::make_shared<OwnedOutput>();
+    owned->meta.width = out.width;
+    owned->meta.height = out.height;
+    owned->meta.frame_count = out.frame_count;
+    owned->meta.audio_rate = out.audio_rate;
+    const auto n = std::size_t(out.frame_count) * out.width * out.height * 3;
+    owned->frames.assign(out.frames, out.frames + n);
+    if (out.audio && out.audio_samples > 0)
+      owned->audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
+    *serve_detail::deferred_writer = [owned, path = job.out, encode, fps] {
+      write_output_media(owned->view(), path, encode, fps);
+    };
+  } else {
+    write_output_media(out, job.out, encode, fps);
+  }
   double dit_ms = 0.0;
   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,

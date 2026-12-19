@@ -49,7 +49,7 @@ struct ImageArtifact {
   std::string content_type;
 };
 
-enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed };
+enum class VideoJobStatus : std::uint8_t { queued, in_progress, completed, failed, encoding };
 enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
 struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
 
@@ -64,11 +64,20 @@ struct VideoRecord {
   std::optional<std::string> remixed_from_video_id, error;
   Clock::time_point started_tp{}, ended_tp{};
   bool has_started = false, has_ended = false, cancelled = false;
+  bool early_tail = false;
+  std::shared_ptr<ArtifactFile> pending_tail;
   RenderSpec spec;
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
   std::filesystem::path output_path;
   ScopedTempFiles temp_inputs;
+};
+
+// Video worker alone can defer the encode. No engine pointers cross threads.
+inline thread_local std::function<void()>* deferred_writer = nullptr;
+struct WriterScope {
+  explicit WriterScope(std::function<void()>* dst) { deferred_writer = dst; }
+  ~WriterScope() { deferred_writer = nullptr; }
 };
 
 inline double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
@@ -125,7 +134,7 @@ struct ServerCore {
   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
-  ArtifactLookup get_video_artifact(const std::string& id);
+  ArtifactLookup get_video_artifact(const std::string& id, bool tail_only = false);
   DeleteResult delete_video(const std::string& id);
   void handle_video_events(httplib::Response& res, std::string_view id);
   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);

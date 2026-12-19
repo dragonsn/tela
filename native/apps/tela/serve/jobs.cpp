@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -30,7 +31,7 @@ using serve_detail::VideoJobStatus;
 using serve_detail::VideoRecord;
 
 const char* status_text(VideoJobStatus st) noexcept {
-  static constexpr const char* k_names[] = {"queued", "in_progress", "completed", "failed"};
+  static constexpr const char* k_names[] = {"queued", "in_progress", "completed", "failed", "encoding"};
   return k_names[static_cast<std::size_t>(st)];
 }
 
@@ -149,11 +150,16 @@ std::optional<nlohmann::json> serve_detail::ServerCore::get_video_json(const std
   return format_video_job(*it->second);
 }
 
-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
+ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, bool tail_only) {
   std::lock_guard<std::mutex> lk(jobs_mu);
   reap_expired_locked(*this);
   const auto it = jobs.find(id);
   if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+  if (tail_only && it->second->status == VideoJobStatus::encoding && it->second->pending_tail) {
+    auto view = std::make_shared<ArtifactFile>();
+    view->latent_tail = it->second->pending_tail;
+    return {ArtifactLookup::Status::ok, std::move(view)};
+  }
   if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
 }
@@ -168,6 +174,10 @@ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
       if (!backend.cancel) return DeleteResult::conflict;
       it->second->cancelled = true;
       trigger_cancel = true;
+    }
+    if (it->second->status == VideoJobStatus::encoding) {
+      // Its GPU work has finished. Never cancel the next GPU job.
+      it->second->cancelled = true;
     }
     jobs.erase(it);
     queue.erase(std::remove(queue.begin(), queue.end(), id), queue.end());
@@ -231,6 +241,8 @@ std::optional<ImageArtifact> serve_detail::ServerCore::find_image_artifact(const
 }
 
 void serve_detail::ServerCore::run_video_worker() {
+  // At most one CPU writer overlaps the next GPU render. Join on shutdown.
+  std::future<void> writer;
   while (true) {
     std::shared_ptr<VideoRecord> rec;
     {
@@ -253,19 +265,14 @@ void serve_detail::ServerCore::run_video_worker() {
       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
       events_cv.notify_all();
     };
-    step_trace::Capture trace;
-    auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+    auto finish = [this, rec](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
+        rec->pending_tail.reset();
         if (err || rec->cancelled) {
           rec->status = VideoJobStatus::failed;
           rec->error = err ? std::move(*err) : std::string("cancelled");
         } else {
-          for (const auto& x : trace.samples) {
-            rec->attention_steps.push_back({{"step", x.step}, {"steps", x.steps}, {"rows", x.rows},
-                                            {"min_rows", x.min_rows}, {"topk", x.topk},
-                                            {"warmup", x.warmup}, {"sparse", x.sparse}});
-          }
           rec->artifact = std::move(art), rec->result = std::move(res);
           rec->status = VideoJobStatus::completed, rec->progress = 100;
         }
@@ -280,13 +287,46 @@ void serve_detail::ServerCore::run_video_worker() {
       if (!backend.render) throw std::runtime_error("render backend not configured");
       std::shared_ptr<ArtifactFile> tail;
       if (!rec->spec.tail_path.empty()) tail = std::make_shared<ArtifactFile>(rec->spec.tail_path);
+      std::function<void()> encode;
+      step_trace::Capture trace;
+      WriterScope scope(rec->early_tail ? &encode : nullptr);
       RenderResult res = backend.render(rec->spec, on_progress);
       renders.fetch_add(1, std::memory_order_relaxed);
-      std::error_code sz_ec;
-      const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
-      auto file = std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz);
-      file->latent_tail = std::move(tail);
-      finish(std::move(res), std::move(file), std::nullopt);
+      {
+        std::lock_guard<std::mutex> lk(jobs_mu);
+        for (const auto& x : trace.samples) {
+          rec->attention_steps.push_back({{"step", x.step}, {"steps", x.steps}, {"rows", x.rows},
+                                          {"min_rows", x.min_rows}, {"topk", x.topk},
+                                          {"warmup", x.warmup}, {"sparse", x.sparse}});
+        }
+        if (encode) {
+          rec->pending_tail = tail;
+          rec->result = res;
+          rec->status = VideoJobStatus::encoding;
+          ++rec->version;
+        }
+      }
+      if (encode) events_cv.notify_all();
+      const bool deferred = bool(encode);
+      auto publish = [rec, tail, finish, res = std::move(res), encode = std::move(encode)]() mutable {
+        try {
+          if (encode) {
+            const auto start = Clock::now();
+            encode();
+            const double elapsed = since_ms(start);
+            res.wall_ms += elapsed;
+            res.io_ms += elapsed;
+          }
+          auto file = std::make_shared<ArtifactFile>(rec->output_path, fs::file_size(rec->output_path));
+          file->latent_tail = tail;
+          finish(std::move(res), std::move(file), std::nullopt);
+        } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
+        catch (...) { finish(std::nullopt, nullptr, std::string("media write error")); }
+      };
+      if (deferred) {
+        if (writer.valid()) writer.get();
+        writer = std::async(std::launch::async, std::move(publish));
+      } else publish();
     } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
     catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
     rec->temp_inputs.clear();
