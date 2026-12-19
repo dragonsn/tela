@@ -88,6 +88,7 @@ struct RenderBackend {
   bool allow_legacy_render = false;
   bool preload_codecs = true;
   bool initially_ready = true;
+  bool dwd_single_pass = false;
 };
 
 bool has_header_crlf(std::string_view value) noexcept;

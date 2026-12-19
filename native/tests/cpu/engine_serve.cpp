@@ -5,6 +5,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/h3/options.h"
+#include "models/h3/pack.h"
 #include "render_spec.h"
 #include "serve.h"
 
@@ -753,6 +754,79 @@ void test_openai_videos_contract() {
   server.stop();
 }
 
+void test_dwd_single_pass() {
+  const auto cfg = cli::parse_serve_args({"--checkpoint", "base.safetensors", "--dwd-adapter", "models/pi.safetensors",
+                                         "--lora", "none", "--sampler", "piflow", "--steps", "2", "--shift", "12/3",
+                                         "--cfg", "1", "--spark", "on"});
+  cli::ServeOptionPolicy policy;
+  auto disabled = cfg.engine_options;
+  disabled.push_back("dwd-adapter=none");
+  cli::partition_startup_options(disabled, policy);
+  require(!policy.dwd_single_pass, "cleared DWD adapter disables HTTP opt-in");
+  for (const char* conflict : {"cfg=2", "window-frames=124"}) {
+    auto invalid = cfg.engine_options;
+    invalid.push_back(conflict);
+    require(check::error_of([&] { cli::partition_startup_options(invalid, policy); }).find("DWD") != std::string::npos,
+            "incompatible DWD startup options fail before loading");
+  }
+  cli::partition_startup_options(cfg.engine_options, policy);
+  require(policy.dwd_single_pass, "serve opts into DWD");
+  policy.startup_family = "h3";
+  policy.startup_checkpoint = "base.safetensors";
+  const auto eff = cli::build_effective_options(policy, policy.startup_checkpoint, "h3", std::vector<std::string>{"audio=generate"});
+  const std::vector<std::string_view> views(eff.begin(), eff.end());
+  const auto opts = model::parse(engine::parse(views));
+  require(opts.dwd_adapter == "models/pi.safetensors" && opts.loras.empty() && opts.steps == 2 &&
+              opts.pack.sampler == model::Sampler::piflow && opts.pack.shift_video == 12 && opts.pack.shift_audio == 3 &&
+              opts.cfg_scale == 1 && !opts.window_frames && !opts.window_overlap, "DWD options survive per-job reset");
+  const engine::RenderCompat compat{.has_dwd_adapter = true, .cfg_scale = opts.cfg_scale, .audio_mode = opts.pack.audio_mode};
+  const auto single = engine::plan_windows(37, 0, 0, 0, 0);
+  engine::check_render_compat({}, single, compat);
+  const auto split = engine::plan_windows(37, 0, 0, 0, 0, [](int t) { return engine::WindowFit{t < 37}; });
+  require(check::error_of([&] { engine::check_render_compat({}, split, compat); }).find("memory budget") != std::string::npos,
+          "automatic windowing gives actionable DWD error");
+
+  TempDir tmp("tela_dwd");
+  cli::RenderBackend backend;
+  backend.work_dir = tmp.dir;
+  backend.dwd_single_pass = policy.dwd_single_pass;
+  backend.render = [](const cli::RenderSpec& spec, const cli::ProgressFn&) {
+    write_bytes(spec.out, "mp4");
+    return cli::RenderResult{.out = spec.out, .frames = spec.frames};
+  };
+  cli::HttpServer server(std::move(backend));
+  server.start();
+  httplib::Client client("127.0.0.1", server.port());
+  const auto health = client.Get("/health");
+  require(health && nlohmann::json::parse(health->body).value("dwd_single_pass", false), "DWD health capability");
+  const nlohmann::json job{{"prompt", "x"}, {"dwd_adapter", "startup"}, {"frames", 124}, {"size", "320x512"},
+                           {"steps", 2}, {"sampler", "piflow"}, {"shift", "12/3"}, {"cfg", 1.0}, {"audio", "generate"},
+                           {"step_cache", "off"}, {"ref_cache", "off"}, {"spark", "on"}, {"spark_min_rows", 4096},
+                           {"spark_topk", 0.2}, {"spark_warmup", 0.2}, {"crf", 27}};
+  const nlohmann::json invalid{{"dwd_adapter", "pi.safetensors"}, {"cfg", 2}, {"window_frames", 124},
+                              {"window_overlap", 22}, {"window_blend", "warmup:2:22"}, {"options", {"dwd-adapter=/tmp/pi"}},
+                              {"canvas", "data:application/x-safetensors;base64,YQ=="}, {"checkpoint", "other.safetensors"}};
+  for (const auto& [key, value] : invalid.items()) {
+    auto bad = job;
+    bad[key] = value;
+    const auto r = client.Post("/v1/videos", bad.dump(), "application/json");
+    require(r && r->status == 400, "DWD rejects " + key);
+  }
+  for (const auto* header : {"X-H3-Tail", "X-H3-Early-Tail", "X-H3-Anchor"}) {
+    const auto tail = client.Post("/v1/videos", {{header, "7"}}, job.dump(), "application/json");
+    require(tail && tail->status == 400, "DWD rejects latent export before enqueue");
+  }
+  const auto ok = client.Post("/v1/videos", job.dump(), "application/json");
+  require(ok && ok->status == 202, "DWD accepts single-pass video");
+  auto next = job;
+  next["first_frame"] = "data:image/png;base64,YQ==";
+  next["refs"] = {next.at("first_frame")};
+  next["audio"] = "none";
+  const auto idle = client.Post("/v1/videos", next.dump(), "application/json");
+  require(idle && idle->status == 202, "DWD accepts a silent pixel-anchored continuation");
+  server.stop();
+}
+
 void test_http_smuggling_fail_closed() {
   TempDir tmp("tela_smuggling");
   const fs::path work_dir = tmp.dir / "work";
@@ -777,6 +851,7 @@ void test_http_smuggling_fail_closed() {
       R"({"prompt":"x","capture_hessians":"/tmp/pwn"})",
       R"({"prompt":"x","options":["capture_hessians=/tmp/pwn"]})",
       R"({"prompt":"x","dwd_adapter":"/etc/shadow"})",
+      R"({"prompt":"x","dwd_adapter":"startup"})",
       R"({"prompt":"x","options":["dwd_adapter=/etc/shadow"]})",
       R"({"prompt":"x","lora":"../../evil.safetensors"})",
       R"({"prompt":"x","options":["lora=../../evil.safetensors"]})",
@@ -949,6 +1024,7 @@ int main() {
     test_openai_error_envelope_and_wire_http();
     test_openai_images_generations_and_edits();
     test_openai_videos_contract();
+    test_dwd_single_pass();
     test_http_smuggling_fail_closed();
     test_prod_lifecycle_and_tsan_concurrency();
   });

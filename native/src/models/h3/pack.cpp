@@ -1120,6 +1120,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     }
   }
   if (!wplan.is_windowed()) return;
+  if (c.has_dwd_adapter && wplan.auto_windowed)
+    fail("--dwd-adapter requires a single pass but the clip exceeds the memory budget; reduce resolution or frames");
   if (c.has_dwd_adapter)
     fail("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
   if (c.cfg_scale > 1.0f)

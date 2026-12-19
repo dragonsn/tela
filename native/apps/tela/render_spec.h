@@ -107,6 +107,7 @@ struct MediaResolver {
   ScopedTempFiles* temps = nullptr;
   std::atomic<std::uint64_t>* seq = nullptr;
   bool allow_local_paths = false;
+  std::string_view startup_asset{};
 
   std::string resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject = false) const;
   std::string resolve_media(std::string_view param, std::string_view value, std::string_view fallback_ext = ".png") const;
@@ -118,6 +119,7 @@ struct ServeOptionPolicy {
   std::vector<std::string> global_options, startup_family_options, default_preset_options;
   std::string startup_checkpoint, startup_family;
   bool startup_is_upscaler = false;
+  bool dwd_single_pass = false;
 };
 
 namespace base64 {
@@ -188,6 +190,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
 void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr);
+void validate_dwd_single_pass(std::span<const std::string> opts, float cfg);
 
 void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
                                const std::filesystem::path& default_preset = {});

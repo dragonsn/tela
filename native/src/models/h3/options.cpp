@@ -428,7 +428,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
-      {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
+      {"dwd-adapter", K::model_asset, H::startup_only, R::none, "diffusion_models"},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},

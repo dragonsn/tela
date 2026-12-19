@@ -1,5 +1,32 @@
 # H3LiveChat fork of Tela
 
+## Experimental single-pass DWD on the dwd-single-pass branch
+
+Build the current checkout as described below. The historical binaries lack the HTTP capability.
+Start a dedicated H3 listener with an explicit base checkpoint, text encoder and model roots.
+Append the following options for the pi-H3 1.5 two-step DWD adapter.
+
+```text
+--listen 127.0.0.1:8767 --dwd-adapter <local-file> --lora none --quant dit=w4a8 --sampler piflow --steps 2 --shift 12/3 --cfg 1 --spark on
+```
+
+An active startup adapter enables `dwd_single_pass` in `GET /health`. Wait for `ready`.
+On `POST /v1/videos`, set `"dwd_adapter":"startup"` to require this capability.
+The marker asserts the server's selection. It never enters the model path parser.
+The configured adapter applies to all video jobs for the lifetime of this listener.
+Without a startup adapter, the marker returns HTTP 400. Client paths and filenames are always rejected.
+The same checks apply to multipart fields and entries in `options`.
+
+Submit one shot per request. Use the startup checkpoint, no AnyFlow overlay, no `window_*`,
+no canvas, no tail or Anchor headers and CFG 1. A PNG `first_frame` is supported.
+If the planner needs automatic windowing, reduce resolution or frame count. The single-pass
+memory requirement still applies. DWD bypasses video VAE decoding. Reference encoding,
+audio processing and startup codec preloading can still require the ordinary codec files.
+The test `ctest --test-dir build -L cpu -R engine_serve --output-on-failure` covers the
+HTTP contract with a CPU backend. It does not measure generation or continuity.
+
+## Historical release
+
 Private Windows x64 release [tela-v0.5.19-h3livechat-20261219](https://github.com/dragonsn/tela/releases/tag/tela-v0.5.19-h3livechat-20261219) on `h3livechat`. Upstream is `sfumato-ai/tela` v0.5.19 at `1210246cb48f50a7d24c2b3cb9001fd1392fdbe8`. Keep the fork and assets private. See [LICENSE](LICENSE) for BSL-1.1 terms.
 
 ## Which files to install

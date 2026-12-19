@@ -340,7 +340,7 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
   const bool has_live = static_cast<bool>(s.backend.residency_status);
   const engine::ResidencyStatus rs = has_live ? s.backend.residency_status() : engine::ResidencyStatus{};
   const bool eff_preload = has_live ? (rs.has_aux_stages ? rs.aux_resident : false) : s.backend.preload_codecs;
-  send_json(res, 200,
+  nlohmann::json health =
             {{"status", is_r ? "ok" : (s.draining.load(std::memory_order_acquire) ? "draining" : "loading")},
              {"ok", true}, {"ready", is_r}, {"version", H3_VERSION}, {"abi_version", h3_abi_version()},
              {"gpu", s.backend.gpu_name}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb},
@@ -355,7 +355,9 @@ void handle_health(serve_detail::ServerCore& s, httplib::Response& res) {
                {"spill_bytes", rs.spill_bytes},
                {"aux_evictions", rs.aux_evictions},
                {"heap_parks", rs.heap_parks},
-               {"degraded_reason", rs.degraded_reason ? rs.degraded_reason : ""}}}});
+               {"degraded_reason", rs.degraded_reason ? rs.degraded_reason : ""}}}};
+  if (s.backend.dwd_single_pass) health["dwd_single_pass"] = true;
+  send_json(res, 200, health);
 }
 
 void handle_metrics(serve_detail::ServerCore& s, httplib::Response& res) {
@@ -515,7 +517,8 @@ void handle_image(serve_detail::ServerCore& s, const httplib::Request& req, http
 void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {
   check_serving_ready(s);
   auto rec = std::make_shared<VideoRecord>();
-  const MediaResolver resolver = make_resolver(s, rec->temp_inputs);
+  MediaResolver resolver = make_resolver(s, rec->temp_inputs);
+  if (s.backend.dwd_single_pass) resolver.startup_asset = "dwd-adapter";
   const engine::Family* family = nullptr;
   std::optional<engine::ModelSpec> mspec;
 
@@ -568,6 +571,14 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : double(k_default_video_fps);
   if (rec->spec.frames == 0 && rec->spec.seconds) rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
+  if (s.backend.dwd_single_pass) {
+    validate_dwd_single_pass(rec->spec.options, rec->spec.cfg);
+    if ((!rec->spec.model.empty() && rec->spec.model != def_model) || has_option_key(rec->spec.options, "checkpoint") ||
+        standalone_up_vid)
+      throw BadRequest("DWD single-pass requires the startup model", "model");
+    for (const auto* header : {"X-H3-Tail", "X-H3-Early-Tail", "X-H3-Anchor"})
+      if (req.has_header(header)) throw BadRequest("DWD single-pass does not support latent handoff", header);
+  }
   preflight_validate_options(rec->spec.options, family);
 
   rec->id = next_id(s, "vid");

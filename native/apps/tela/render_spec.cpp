@@ -707,6 +707,11 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     const std::string low = ascii_lower(value);
     if (def->http == engine::HttpPolicy::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
+    if (def->http == engine::HttpPolicy::startup_only) {
+      if (res.startup_asset != key || value != "startup")
+        throw BadRequest("use '" + key + "=startup' with tela serve --" + key + " <path> on /v1/videos", param);
+      return;
+    }
     if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
         !is_bare_asset_spec(value, def->repeatable || def->allow_colon_suffix))
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
@@ -850,6 +855,15 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
   }
 }
 
+void validate_dwd_single_pass(std::span<const std::string> opts, float cfg) {
+  if (cfg > 1.f) throw BadRequest("DWD single-pass requires cfg <= 1.0", "cfg");
+  for (const auto& opt : opts) {
+    const auto key = parse::split_pair(opt, true).key;
+    if (key.starts_with("window-") || key == "canvas")
+      throw BadRequest("DWD single-pass requires omitting '" + key + "'", key);
+  }
+}
+
 void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
                                const fs::path& default_preset) {
   policy.global_options.clear();
@@ -887,6 +901,9 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 
   const std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
+  const std::string dwd = ascii_lower(find_option_value(parsed.extra, "dwd-adapter"));
+  policy.dwd_single_pass = !dwd.empty() && dwd != "none" && dwd != "off";
+  if (policy.dwd_single_pass) validate_dwd_single_pass(parsed.extra, parsed.cfg_scale);
   for (const std::string& ex : parsed.extra) policy.startup_family_options.push_back(ex);
   for (const engine::OptionEvent& ev : parsed.history) {
     if (ev.kind != engine::OptionEvent::Kind::pair) continue;
