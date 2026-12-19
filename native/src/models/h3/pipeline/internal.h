@@ -4,6 +4,7 @@
 #include "engine/inpaint.h"
 #include "engine/pipeline.h"
 #include "models/h3/cache.h"
+#include "models/h3/live_anchor.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
 #include "models/h3/options.h"
@@ -46,6 +47,8 @@ struct CanvasState {
   std::vector<std::uint8_t> orig_rgb, render_rgb;
   std::vector<float> orig_mask, render_mask, audio;
   engine::Canvas encoded;
+  float anchor_strength = 0;
+  live_anchor::Reference anchor_ref{};
 };
 
 struct RenderState {

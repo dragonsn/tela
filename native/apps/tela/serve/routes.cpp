@@ -579,6 +579,7 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->spec.out = rec->output_path.string();
   if (req.get_header_value("X-H3-Tail") == "7")
     rec->spec.tail_path = rec->spec.out + ".tail.safetensors";
+  rec->spec.capture_anchor = req.get_header_value("X-H3-Anchor") == "capture";
 
   const auto reply = s.enqueue_video(rec);
   if (!reply) {

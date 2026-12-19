@@ -8,6 +8,7 @@
 #include "models/h3/video_vae.h"
 #include "models/h3/video_vae_config.h"
 
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -72,6 +73,14 @@ CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff)
   if (const auto it = st.metadata().find("h3_live_prefix_v1"); it != st.metadata().end()) {
     const int keep = it->second == "7" ? 7 : it->second == "2" ? 2 : 0;
     if (!keep || keep >= t) throw engine::ValidationError("invalid H3 prefix", "canvas");
+    if (const auto anchor = st.metadata().find("h3_anchor_v1"); anchor != st.metadata().end()) {
+      const auto data = nlohmann::json::parse(anchor->second);
+      next.anchor_strength = data.at("strength").get<float>();
+      if (keep != live_anchor::history || data.at("reference").size() != live_anchor::channels ||
+          !(next.anchor_strength >= 0 && next.anchor_strength <= 1))
+        throw engine::ValidationError("invalid H3 anchor", "canvas");
+      next.anchor_ref = data.at("reference").get<live_anchor::Reference>();
+    }
     next.encoded.mask.assign(count, 1.f);
     for (int i = 0; i < model::latent_channels; ++i)
       std::fill_n(next.encoded.mask.data() + i * t * h * w, keep * h * w, 0.f);

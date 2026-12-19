@@ -535,6 +535,13 @@ class H3Pipeline final : public engine::Pipeline {
     }
 
     model::Result dit_result = run_dit(s, in, stream, out);
+    // Decode and hand off the same adjusted tensor. The frozen prefix is read-only.
+    if (s.canvas.anchor_strength > 0) {
+      const auto start = Clock::now();
+      live_anchor::apply(dit_result.video, s.request.video_t, s.canvas.anchor_ref, s.canvas.anchor_strength);
+      log("anchor", std::format("strength={} t={} history=7 ramp=10 elapsed_ms={:.3f}",
+                                s.canvas.anchor_strength, s.request.video_t, since_ms(start)));
+    }
     engine::Decoded decoded;
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
 

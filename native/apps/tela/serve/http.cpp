@@ -1,5 +1,6 @@
 #include "serve/internal.h"
 #include "core/safetensors.h"
+#include "models/h3/live_anchor.h"
 
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -173,7 +174,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       std::copy_n(out.latent + ((i + 1) * t - keep) * hw, keep * hw, tail.data() + i * keep * hw);
     const TensorView view{Dtype::f32, {c, keep, h, w},
                           reinterpret_cast<const std::byte*>(tail.data()), tail.size() * sizeof(float)};
-    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}});
+    std::vector<std::pair<std::string, std::string>> metadata;
+    if (job.capture_anchor) {
+      const auto ref = live_anchor::measure({out.latent, out.latent_floats}, t);
+      metadata.emplace_back("h3_anchor_v1", nlohmann::json(ref).dump());
+    }
+    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}}, metadata);
   }
   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
   double dit_ms = 0.0;

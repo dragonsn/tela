@@ -48,6 +48,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
   std::string tail_path;
+  bool capture_anchor = false;
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
