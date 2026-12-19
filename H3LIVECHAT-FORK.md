@@ -18,7 +18,7 @@ The release contains the original five deployed files and `SHA256SUMS`. Put the 
 
 ## Patch history and Web counterparts
 
-The companion [private patch directory](https://github.com/dragonsn/H3LiveChat/tree/1d324f4e1bfad517f7286fcaadfaea1f06503b56/patches) contains historical deltas against different bases. The native changes are already applied here.
+See the [nine native patches and their bases](patches/README.md) and the companion [Web patch directory](https://github.com/dragonsn/H3LiveChat/tree/master/patches). The branch contains the deployed native changes. Alternative experiments such as the INT4 sweep are separate.
 
 1. **Tail and canvas** (`7eea780`). POST `/v1/videos` with `X-H3-Tail: 7` to export the final seven slots per channel. GET `/v1/videos/{id}/content?variant=h3-tail` returns a safetensors file with F32 `video` shaped `[24,7,H,W]`. On input, `h3_live_prefix_v1` freezes 2 or 7 slots. The active exporter is in `serve/http.cpp`. The unused two-slot helper in `serve/latent_tail.h` predates the deployed path. See `context-18769-{tela,web}.patch`, `h3-prefix-web.patch` and `live-latent-web.patch`. The kernel delta selects the dense scatter template via the tag in `chunked.cu` and fixes indentation in `wgemm.cu`.
 2. **Speech overlap** (also in `7eea780`). `h3_live_quiet_v1=22` requires seven frozen video slots. Encode silence and mask the corresponding audio ticks. See `live-latent-7-{tela,web}.patch`. Seven denotes latent time positions, independent of DiT sampling steps.
@@ -78,6 +78,15 @@ Get-Content SHA256SUMS | ForEach-Object {
 All native changes were recovered. The archived legacy, live7 and initial anchor source trees differ from their Git counterparts only by an unused header and line endings. All 932 files in the deployed anchor tree match after newline normalization. The split patch changes only `pipeline.cpp`. Its Git blob matches the deployment build input (SHA256 `0d3b631bf7fabafc1413701a274861c3245497396536cd3162ab8bcbd6590206` for the source file). The deployed Web patch reproduced all ten staged text files after newline normalization.
 
 Two clean compilations were checked. The portable Git build above produced different raw hashes. The second used the verified original source paths and original link order, with all objects rebuilt in separate output directories. [compare_pe.py](tools/live-7/compare_pe.py) found **all five files identical after excluding only COFF, debug and export timestamps** in memory. The raw files were left untouched. Run `python tools/live-7/compare_pe.py ORIGINAL_DIR REFERENCE_BUILD_DIR` on matching-layout builds. Use the release checksums for deployment.
+
+An independent rebuild confirmed that the historical working directory matters as well.
+Use separate output trees for the three original source paths. Build the initial anchor tree at
+`7b9bc4c`, then recompile `dit.cpp` and the three serve units against the `5c575ff` headers and sources.
+Use the original long include paths for those units. For split, use the historical short include paths,
+compile the verified `0b7bc7c` source as relative `pipeline.cpp` from its original working directory,
+and link `dit.cpp.obj` then `lens.obj` before the libraries. Changing the directory alone can change
+anonymous namespace identifiers. Keep all new objects and link outputs outside the archived inputs.
+The portable script rebuilds the source snapshots without reproducing this machine-specific layout.
 
 - All four deployed and rebuilt CLIs reported v0.5.19 ABI v5 and passed request-mode dry runs with `-o latent` and a missing-output negative check.
 - 15 Web tests passed (`scripts.test_reanchor`, `scripts.test_anchor_toggle`). CPU replay of 100 archived anchor segments left the prefix intact with maximum absolute error 0.

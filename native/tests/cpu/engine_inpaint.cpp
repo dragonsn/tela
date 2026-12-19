@@ -159,11 +159,12 @@ void test_latent_canvas_rejections() {
   write_canvas_fixture(opts.canvas, Dtype::i32, valid, std::vector<std::int32_t>(values.size()));
   rejects("F32, F16 or BF16");
   struct InvalidGrid { std::vector<std::int64_t> shape; const char* reason; };
-  for (const auto& [shape, reason] : std::initializer_list<InvalidGrid>{
-           {{channels, 2, 2}, "shape"}, {{1, channels, 2, 2, 2}, "shape"}, {{4, 2, 2, 2}, "shape"},
-           {{channels, 0, 2, 2}, "time"}, {{channels, 3, 2, 2}, "time"}, {{channels, 4, 2, 2}, "time"},
-           {{channels, 1, 3, 2}, "spatial"}, {{channels, 1, 0, 2}, "spatial"}, {{channels, 1, 2, 3}, "spatial"},
-           {{channels, (std::int64_t{1} << 32) + 1, 0, 2}, "time"}}) {
+  const InvalidGrid invalid_grids[]{
+      {{channels, 2, 2}, "shape"}, {{1, channels, 2, 2, 2}, "shape"}, {{4, 2, 2, 2}, "shape"},
+      {{channels, 0, 2, 2}, "time"}, {{channels, 3, 2, 2}, "time"}, {{channels, 4, 2, 2}, "time"},
+      {{channels, 1, 3, 2}, "spatial"}, {{channels, 1, 0, 2}, "spatial"}, {{channels, 1, 2, 3}, "spatial"},
+      {{channels, (std::int64_t{1} << 32) + 1, 0, 2}, "time"}};
+  for (const auto& [shape, reason] : invalid_grids) {
     const auto count = std::accumulate(shape.begin(), shape.end(), std::size_t{1}, std::multiplies<>{});
     write_canvas_fixture(opts.canvas, Dtype::f32, shape, std::vector<float>(count));
     rejects(reason);
