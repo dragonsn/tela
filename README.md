@@ -1,3 +1,7 @@
+**Private H3LiveChat fork** · [Windows binaries and checksums](https://github.com/dragonsn/tela/releases/tag/tela-v0.5.19-h3livechat-20261219) · [Build, configuration and Web patches](H3LIVECHAT-FORK.md)
+
+Install the four EXEs and `h3.dll` in `H3LiveChat/releases/latent-20261214-live/bin/`. Obtain `cublasLt64_12.dll` and `cudart64_12.dll` separately from the NVIDIA CUDA Toolkit 12.x for Windows x64. Keep the binaries and source in the private repositories.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
