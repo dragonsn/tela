@@ -1,0 +1,103 @@
+diff --git a/native/apps/tela/serve/internal.h b/native/apps/tela/serve/internal.h
+index 09e2c80..236cb87 100644
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -54,6 +54,7 @@ enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
+ struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
+ 
+ struct VideoRecord {
++  nlohmann::json attention_steps;
+   std::string id, model, size_label;
+   VideoJobStatus status = VideoJobStatus::queued;
+   int progress = 0;
+diff --git a/native/apps/tela/serve/jobs.cpp b/native/apps/tela/serve/jobs.cpp
+index b58598e..452870c 100644
+--- a/native/apps/tela/serve/jobs.cpp
++++ b/native/apps/tela/serve/jobs.cpp
+@@ -1,4 +1,5 @@
+ #include "serve/internal.h"
++#include "plan/step_trace.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -59,6 +60,7 @@ nlohmann::json format_video_job(const VideoRecord& rec) {
+     j["width"] = rec.result->width, j["height"] = rec.result->height;
+     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
+                  {"decode_ms", rec.result->decode_ms}, {"io_ms", rec.result->io_ms}, {"cache_hit", rec.result->cache_hit}};
++    if (!rec.attention_steps.empty()) j["tela"]["attention_steps"] = rec.attention_steps;
+   }
+   return j;
+ }
+@@ -251,6 +253,7 @@ void serve_detail::ServerCore::run_video_worker() {
+       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
+       events_cv.notify_all();
+     };
++    step_trace::Capture trace;
+     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+       {
+         std::lock_guard<std::mutex> lk(jobs_mu);
+@@ -258,6 +261,11 @@ void serve_detail::ServerCore::run_video_worker() {
+           rec->status = VideoJobStatus::failed;
+           rec->error = err ? std::move(*err) : std::string("cancelled");
+         } else {
++          for (const auto& x : trace.samples) {
++            rec->attention_steps.push_back({{"step", x.step}, {"steps", x.steps}, {"rows", x.rows},
++                                            {"min_rows", x.min_rows}, {"topk", x.topk},
++                                            {"warmup", x.warmup}, {"sparse", x.sparse}});
++          }
+           rec->artifact = std::move(art), rec->result = std::move(res);
+           rec->status = VideoJobStatus::completed, rec->progress = 100;
+         }
+diff --git a/native/src/models/h3/dit.cpp b/native/src/models/h3/dit.cpp
+index 4843143..e467f77 100644
+--- a/native/src/models/h3/dit.cpp
++++ b/native/src/models/h3/dit.cpp
+@@ -1,4 +1,5 @@
+ #include "models/h3/dit_graph.h"
++#include "plan/step_trace.h"
+ #include "models/h3/dit.h"
+ #include "models/h3/hessian_h3.h"
+ #include "models/h3/dit_sampler.h"
+@@ -239,6 +240,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
+   const int g_dim = g_heads * head_dim;
+   const bool unaliased = G > 1;
+   const bool is_dense = plan::is_dense_step(attention, at);
++  if (at.block == 0 && step_trace::sink)
++    step_trace::sink->push_back({at.step + 1, at.steps, at.layout->rows, attention.min_rows,
++                                attention.topk, attention.warmup, !is_dense});
+ 
+   __nv_bfloat16* reuse_store =
+       rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
+@@ -393,6 +397,9 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
+   perf::Range nvtx_attn("attention");
+   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
+   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
++  if (at.block == 0 && step_trace::sink)
++    step_trace::sink->push_back({at.step + 1, at.steps, at.layout->rows, attention.min_rows,
++                                attention.topk, attention.warmup, plan.keys != attn::Keys::all});
+   attn::attend(args, plan, stream);
+   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
+ }
+diff --git a/native/src/plan/step_trace.h b/native/src/plan/step_trace.h
+new file mode 100644
+index 0000000..6c57e71
+--- /dev/null
++++ b/native/src/plan/step_trace.h
+@@ -0,0 +1,17 @@
++#pragma once
++#include <vector>
++
++namespace h3::step_trace {
++struct Sample {
++  int step, steps, rows, min_rows;
++  float topk, warmup;
++  bool sparse;
++};
++// Only the synchronous serve video worker enables collection, scoped to one job.
++inline thread_local std::vector<Sample>* sink = nullptr;
++struct Capture {
++  std::vector<Sample> samples;
++  Capture() { sink = &samples; }
++  ~Capture() { sink = nullptr; }
++};
++}

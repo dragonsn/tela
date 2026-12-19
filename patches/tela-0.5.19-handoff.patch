@@ -1,0 +1,189 @@
+--- a/native/apps/tela/render_spec.h
++++ b/native/apps/tela/render_spec.h
+@@ -47,6 +47,7 @@
+   std::uint64_t seed = 0;
+   engine::VideoEncodeOptions video_encode{};
+   bool has_crf = false;
++  bool export_tail = false;
+ };
+ 
+ struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -64,7 +64,7 @@
+   bool has_started = false, has_ended = false, cancelled = false;
+   RenderSpec spec;
+   std::optional<RenderResult> result;
+-  std::shared_ptr<ArtifactFile> artifact;
++  std::shared_ptr<ArtifactFile> artifact, tail;
+   std::filesystem::path output_path;
+   ScopedTempFiles temp_inputs;
+ };
+@@ -123,7 +123,7 @@
+   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
+   std::vector<nlohmann::json> list_videos(bool asc);
+   std::optional<nlohmann::json> get_video_json(const std::string& id);
+-  ArtifactLookup get_video_artifact(const std::string& id);
++  ArtifactLookup get_video_artifact(const std::string& id, bool tail = false);
+   DeleteResult delete_video(const std::string& id);
+   void handle_video_events(httplib::Response& res, std::string_view id);
+   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
+--- a/native/apps/tela/serve/jobs.cpp
++++ b/native/apps/tela/serve/jobs.cpp
+@@ -89,7 +89,7 @@
+     const std::uint64_t cap = static_cast<std::uint64_t>(core.backend.max_work_mb) << 20;
+     auto total_bytes = [&] {
+       std::uint64_t sum = 0;
+-      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes;
++      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes + (rec->tail ? rec->tail->bytes : 0);
+       return sum;
+     };
+     while (total_bytes() > cap && evict_one_finished_locked(core)) {}
+@@ -147,13 +147,14 @@
+   return format_video_job(*it->second);
+ }
+ 
+-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
++ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, bool tail) {
+   std::lock_guard<std::mutex> lk(jobs_mu);
+   reap_expired_locked(*this);
+   const auto it = jobs.find(id);
+   if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+   if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
+-  return {ArtifactLookup::Status::ok, it->second->artifact};
++  if (tail && !it->second->tail) return {ArtifactLookup::Status::not_found, nullptr};
++  return {ArtifactLookup::Status::ok, tail ? it->second->tail : it->second->artifact};
+ }
+ 
+ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
+@@ -255,6 +256,7 @@
+       {
+         std::lock_guard<std::mutex> lk(jobs_mu);
+         if (err || rec->cancelled) {
++          rec->tail.reset();
+           rec->status = VideoJobStatus::failed;
+           rec->error = err ? std::move(*err) : std::string("cancelled");
+         } else {
+@@ -271,6 +273,7 @@
+     try {
+       if (!backend.render) throw std::runtime_error("render backend not configured");
+       RenderResult res = backend.render(rec->spec, on_progress);
++      if (rec->tail) rec->tail->bytes = fs::file_size(rec->tail->path);
+       renders.fetch_add(1, std::memory_order_relaxed);
+       std::error_code sz_ec;
+       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
+--- a/native/apps/tela/serve/routes.cpp
++++ b/native/apps/tela/serve/routes.cpp
+@@ -577,6 +577,8 @@
+   rec->created_at = unix_now();
+   rec->output_path = s.work_dir / (rec->id + ".mp4");
+   rec->spec.out = rec->output_path.string();
++  rec->spec.export_tail = req.get_header_value("X-H3-Tail") == "7";
++  if (rec->spec.export_tail) rec->tail = std::make_shared<ArtifactFile>(rec->spec.out + ".tail.safetensors");
+ 
+   const auto reply = s.enqueue_video(rec);
+   if (!reply) {
+@@ -697,7 +699,11 @@
+       const std::string& p = req.path;
+       if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
+       if (p == "/readyz") { handle_readyz(*this, res); return; }
+-      if (p == "/health") { handle_health(*this, res); return; }
++      if (p == "/health") {
++        if (req.has_param("handoff")) res.set_header("X-H3-Handoff", "tail-v1");
++        handle_health(*this, res);
++        return;
++      }
+       if (p == "/metrics") { handle_metrics(*this, res); return; }
+       if (p == "/v1/models") { handle_models(*this, res, {}); return; }
+       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
+@@ -713,14 +719,19 @@
+       }
+       if (p == "/v1/videos") { handle_video_list(*this, req, res); return; }
+       if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/content")) {
++        bool tail = false;
+         if (req.has_param("variant")) {
+           const std::string v = ascii_lower(req.get_param_value("variant"));
+-          if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
++          tail = v == "h3-tail";
++          if (!tail && !v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
+         }
+         const std::string id(std::string_view(p).substr(11, p.size() - 19));
+-        auto lookup = get_video_artifact(id);
++        auto lookup = get_video_artifact(id, tail);
+         switch (lookup.status) {
+-          case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
++          case ArtifactLookup::Status::ok:
++            stream_artifact(res, std::move(lookup.file), tail ? "application/x-safetensors" : "video/mp4",
++                            id + (tail ? ".safetensors" : ".mp4"));
++            break;
+           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
+           case ArtifactLookup::Status::not_ready: send_json(res, 409, openai_error(409, "video job is not completed yet", "id")); break;
+         }
+--- /dev/null
++++ b/native/apps/tela/serve/prefix_export.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include "core/safetensors.h"
++#include "h3/engine.h"
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace h3::cli {
++inline void export_tail(const std::string& path, const h3_outputs& out, const h3_output_spec& spec) {
++  constexpr int keep = 7;
++  const auto [fps, c, t, h, w, family] = spec;
++  if (!out.latent || c <= 0 || t < keep || h <= 0 || w <= 0)
++    throw std::runtime_error("missing video latent");
++  std::size_t count = 1;
++  for (const int dim : {c, t, h, w}) {
++    if (count > out.latent_floats / std::size_t(dim)) throw std::runtime_error("short video latent");
++    count *= std::size_t(dim);
++  }
++  if (count != out.latent_floats) throw std::runtime_error("inconsistent video latent");
++  const std::size_t stride = count / c, n = stride / t * keep;
++  std::vector<float> data(n * c);
++  for (int ch = 0; ch < c; ++ch)
++    std::copy_n(out.latent + (ch + 1) * stride - n, n, data.data() + ch * n);
++  if (!std::ranges::all_of(data, [](float v) { return std::isfinite(v); }))
++    throw std::runtime_error("non-finite video tail");
++  const auto bytes = std::as_bytes(std::span(data));
++  const TensorView video{Dtype::f32, {c, keep, h, w}, bytes.data(), bytes.size()};
++  write_safetensors(path + ".tail.safetensors", std::vector<std::pair<std::string, TensorView>>{{"video", video}});
++}
++
++}
+--- a/native/apps/tela/serve/http.cpp
++++ b/native/apps/tela/serve/http.cpp
+@@ -1,5 +1,6 @@
+ #include "serve/internal.h"
+ 
++#include "serve/prefix_export.h"
+ #include "engine/options.h"
+ #include "engine/pipeline.h"
+ #include "serve/auth.h"
+@@ -160,6 +161,7 @@
+   h3_output_spec ospec{};
+   h3_get_output_spec(st.engine, &ospec);
+   const auto io0 = Clock::now();
++  if (job.export_tail) export_tail(job.out, out, ospec);
+   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+   double dit_ms = 0.0;
+   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+--- a/native/src/models/h3/pipeline/inpaint.cpp
++++ b/native/src/models/h3/pipeline/inpaint.cpp
+@@ -68,6 +68,14 @@
+     throw engine::ValidationError("inpaint: latent --canvas element count mismatch", "canvas");
+   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
+     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
++  if (const auto it = st.metadata().find("h3_live_prefix_v1"); it != st.metadata().end()) {
++    const int keep = it->second == "2" ? 2 : it->second == "7" ? 7 : 0;
++    if (!keep || keep >= t || !opts.first_frame.empty() || !opts.last_frame.empty() || opts.pack.denoise != 1.f)
++      throw engine::ValidationError("invalid H3 prefix or incompatible conditioning", "canvas");
++    next.encoded.mask.assign(count, 1.f);
++    for (int ch = 0; ch < model::latent_channels; ++ch)
++      std::fill_n(next.encoded.mask.data() + ch * t * h * w, keep * h * w, 0.f);
++  }
+   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+   next.active = true;
+   return next;

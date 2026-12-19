@@ -1,0 +1,278 @@
+diff --git a/native/apps/tela/render_spec.h b/native/apps/tela/render_spec.h
+--- a/native/apps/tela/render_spec.h
++++ b/native/apps/tela/render_spec.h
+@@ -47,6 +47,7 @@
+   std::uint64_t seed = 0;
+   engine::VideoEncodeOptions video_encode{};
+   bool has_crf = false;
++  std::filesystem::path tail_path;
+ };
+ 
+ struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
+diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
+--- a/native/apps/tela/serve/http.cpp
++++ b/native/apps/tela/serve/http.cpp
+@@ -1,6 +1,7 @@
+ #include "serve/internal.h"
+ 
+ #include "engine/options.h"
++#include "serve/latent_tail.h"
+ #include "engine/pipeline.h"
+ #include "serve/auth.h"
+ 
+@@ -161,6 +162,7 @@
+   h3_get_output_spec(st.engine, &ospec);
+   const auto io0 = Clock::now();
+   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
++  if (!job.tail_path.empty()) serve_detail::write_tail(job.tail_path, out, ospec);
+   double dit_ms = 0.0;
+   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
+diff --git a/native/apps/tela/serve/internal.h b/native/apps/tela/serve/internal.h
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -64,7 +64,7 @@
+   bool has_started = false, has_ended = false, cancelled = false;
+   RenderSpec spec;
+   std::optional<RenderResult> result;
+-  std::shared_ptr<ArtifactFile> artifact;
++  std::shared_ptr<ArtifactFile> artifact, tail;
+   std::filesystem::path output_path;
+   ScopedTempFiles temp_inputs;
+ };
+@@ -123,7 +123,7 @@
+   std::optional<nlohmann::json> enqueue_video(const std::shared_ptr<VideoRecord>& rec);
+   std::vector<nlohmann::json> list_videos(bool asc);
+   std::optional<nlohmann::json> get_video_json(const std::string& id);
+-  ArtifactLookup get_video_artifact(const std::string& id);
++  ArtifactLookup get_video_artifact(const std::string& id, bool tail = false);
+   DeleteResult delete_video(const std::string& id);
+   void handle_video_events(httplib::Response& res, std::string_view id);
+   void store_image_artifact(const std::string& id, std::shared_ptr<ArtifactFile> file, std::string content_type);
+diff --git a/native/apps/tela/serve/jobs.cpp b/native/apps/tela/serve/jobs.cpp
+--- a/native/apps/tela/serve/jobs.cpp
++++ b/native/apps/tela/serve/jobs.cpp
+@@ -89,7 +89,7 @@
+     const std::uint64_t cap = static_cast<std::uint64_t>(core.backend.max_work_mb) << 20;
+     auto total_bytes = [&] {
+       std::uint64_t sum = 0;
+-      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes;
++      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes + (rec->tail ? rec->tail->bytes : 0);
+       return sum;
+     };
+     while (total_bytes() > cap && evict_one_finished_locked(core)) {}
+@@ -147,13 +147,14 @@
+   return format_video_job(*it->second);
+ }
+ 
+-ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id) {
++ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& id, bool tail) {
+   std::lock_guard<std::mutex> lk(jobs_mu);
+   reap_expired_locked(*this);
+   const auto it = jobs.find(id);
+   if (it == jobs.end()) return {ArtifactLookup::Status::not_found, nullptr};
+   if (it->second->status != VideoJobStatus::completed || !it->second->artifact) return {ArtifactLookup::Status::not_ready, nullptr};
+-  return {ArtifactLookup::Status::ok, it->second->artifact};
++  if (tail && !it->second->tail) return {ArtifactLookup::Status::not_found, nullptr};
++  return {ArtifactLookup::Status::ok, tail ? it->second->tail : it->second->artifact};
+ }
+ 
+ DeleteResult serve_detail::ServerCore::delete_video(const std::string& id) {
+@@ -251,6 +252,7 @@
+       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
+       events_cv.notify_all();
+     };
++    std::uint64_t tail_bytes = 0;
+     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+       {
+         std::lock_guard<std::mutex> lk(jobs_mu);
+@@ -258,6 +260,7 @@
+           rec->status = VideoJobStatus::failed;
+           rec->error = err ? std::move(*err) : std::string("cancelled");
+         } else {
++          if (rec->tail) rec->tail->bytes = tail_bytes;
+           rec->artifact = std::move(art), rec->result = std::move(res);
+           rec->status = VideoJobStatus::completed, rec->progress = 100;
+         }
+@@ -271,6 +274,7 @@
+     try {
+       if (!backend.render) throw std::runtime_error("render backend not configured");
+       RenderResult res = backend.render(rec->spec, on_progress);
++      if (rec->tail) tail_bytes = fs::file_size(rec->spec.tail_path);
+       renders.fetch_add(1, std::memory_order_relaxed);
+       std::error_code sz_ec;
+       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
+diff --git a/native/apps/tela/serve/latent_tail.h b/native/apps/tela/serve/latent_tail.h
+new file mode 100644
+--- /dev/null
++++ b/native/apps/tela/serve/latent_tail.h
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include "core/safetensors.h"
++#include "h3/engine.h"
++
++#include <algorithm>
++#include <cmath>
++#include <filesystem>
++#include <stdexcept>
++#include <string_view>
++#include <vector>
++
++namespace h3::cli::serve_detail {
++
++inline void write_tail(const std::filesystem::path& path, const h3_outputs& out, const h3_output_spec& spec) {
++  constexpr int keep = 2;
++  const int c = spec.latent_c, t = spec.latent_t, h = spec.latent_h, w = spec.latent_w;
++  if (!spec.family || std::string_view(spec.family) != "h3" || !out.latent ||
++      c <= 0 || t <= keep || h <= 0 || w <= 0 || out.latent_floats != std::size_t(c) * t * h * w)
++    throw std::runtime_error("handoff: invalid H3 output");
++  const std::size_t plane = std::size_t(h) * w;
++  std::vector<float> tail(std::size_t(c) * keep * plane);
++  for (int i = 0; i < c; ++i) {
++    const auto* src = out.latent + ((std::size_t(i) + 1) * t - keep) * plane;
++    std::copy_n(src, keep * plane, tail.data() + std::size_t(i) * keep * plane);
++  }
++  if (!std::ranges::all_of(tail, [](float v) { return std::isfinite(v); }))
++    throw std::runtime_error("handoff: non-finite latent");
++  const TensorView video{Dtype::f32, {c, keep, h, w}, reinterpret_cast<const std::byte*>(tail.data()),
++                         tail.size() * sizeof(float)};
++  write_safetensors(path, std::vector<std::pair<std::string, TensorView>>{{"video", video}},
++                    std::vector<std::pair<std::string, std::string>>{{"h3_handoff", "keyframe-v1"}});
++}
++
++}
+diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
+--- a/native/apps/tela/serve/routes.cpp
++++ b/native/apps/tela/serve/routes.cpp
+@@ -520,6 +520,7 @@
+   std::optional<engine::ModelSpec> mspec;
+ 
+   std::optional<std::string> size_val, width_val, height_val;
++  const bool export_tail = req.get_header_value("X-H3-Handoff") == "keyframe-v1";
+   bool standalone_up_vid = false;
+   if (req.is_multipart_form_data()) {
+     if (req.form.has_field("model")) rec->spec.model = resolve_verified_model(s, req.form.get_field("model"), &family, &mspec);
+@@ -577,6 +578,10 @@
+   rec->created_at = unix_now();
+   rec->output_path = s.work_dir / (rec->id + ".mp4");
+   rec->spec.out = rec->output_path.string();
++  if (export_tail) {
++    rec->spec.tail_path = s.work_dir / (rec->id + ".tail.safetensors");
++    rec->tail = std::make_shared<ArtifactFile>(rec->spec.tail_path);
++  }
+ 
+   const auto reply = s.enqueue_video(rec);
+   if (!reply) {
+@@ -697,7 +702,11 @@
+       const std::string& p = req.path;
+       if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
+       if (p == "/readyz") { handle_readyz(*this, res); return; }
+-      if (p == "/health") { handle_health(*this, res); return; }
++      if (p == "/health") {
++        if (req.has_param("handoff")) res.set_header("X-H3-Handoff", "keyframe-v1");
++        handle_health(*this, res);
++        return;
++      }
+       if (p == "/metrics") { handle_metrics(*this, res); return; }
+       if (p == "/v1/models") { handle_models(*this, res, {}); return; }
+       if (p.starts_with("/v1/models/")) { handle_models(*this, res, std::string_view(p).substr(11)); return; }
+@@ -713,14 +722,16 @@
+       }
+       if (p == "/v1/videos") { handle_video_list(*this, req, res); return; }
+       if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/content")) {
+-        if (req.has_param("variant")) {
+-          const std::string v = ascii_lower(req.get_param_value("variant"));
+-          if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
+-        }
++        const std::string v = ascii_lower(req.get_param_value("variant"));
++        const bool tail = v == "latent-tail";
++        if (!v.empty() && v != "video" && !tail) throw BadRequest("unsupported variant '" + v + "'", "variant");
+         const std::string id(std::string_view(p).substr(11, p.size() - 19));
+-        auto lookup = get_video_artifact(id);
++        auto lookup = get_video_artifact(id, tail);
+         switch (lookup.status) {
+-          case ArtifactLookup::Status::ok:        stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4"); break;
++          case ArtifactLookup::Status::ok:
++            if (tail) stream_artifact(res, std::move(lookup.file), "application/x-safetensors", id + ".tail.safetensors");
++            else stream_artifact(res, std::move(lookup.file), "video/mp4", id + ".mp4");
++            break;
+           case ArtifactLookup::Status::not_found: send_json(res, 404, openai_error(404, "video job not found: " + id, "id")); break;
+           case ArtifactLookup::Status::not_ready: send_json(res, 409, openai_error(409, "video job is not completed yet", "id")); break;
+         }
+diff --git a/native/src/models/h3/pipeline/encode.cpp b/native/src/models/h3/pipeline/encode.cpp
+--- a/native/src/models/h3/pipeline/encode.cpp
++++ b/native/src/models/h3/pipeline/encode.cpp
+@@ -337,7 +337,12 @@
+   const engine::Encoded* src_encoded = &cond.source();
+   if (s.canvas.active || !s.refmod_blocks.empty()) {
+     augmented = cond.source();
+-    if (s.canvas.active) augmented->canvas = s.canvas.encoded;
++    if (s.canvas.is_tail) {
++      auto& tail = s.canvas.encoded;
++      augmented->keyframes.push_back(engine::Keyframe{0, std::move(tail.latent), tail.t, tail.h, tail.w});
++    } else if (s.canvas.active) {
++      augmented->canvas = s.canvas.encoded;
++    }
+     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
+     src_encoded = &*augmented;
+   }
+@@ -460,6 +465,7 @@
+   }
+   engine::inpaint::CanvasMedia cm;
+   prepare_canvas(opts, s.eff_pack, s.eff, s.canvas, cm);
++  if (s.canvas.is_tail) s.eff_pack.visual_aug = 1.f;
+   engine::resolve_render_audio(s.eff, s.eff_pack, opts.has_explicit_audio_mode, s.canvas.audio, cm, s.canvas.frames);
+   if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
+   if (!opts.refmods.empty()) {
+@@ -484,13 +490,19 @@
+   s.wplan = engine::plan_windows(
+       s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
+       [&](int win_t) -> engine::WindowFit {
+-        const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
++        engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
++        if (s.canvas.is_tail) {
++          const auto& tail = s.canvas.encoded;
++          est.media_tokens += std::size_t(tail.t) * (tail.h / model::patch) * (tail.w / model::patch);
++        }
+         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
+         const model::FitEstimate fe = model::estimate_fit(
+             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+             est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
+         return {fe.fits, fe.peak_bytes};
+       });
++  if (s.canvas.is_tail && s.wplan.is_windowed())
++    throw engine::ValidationError("handoff: requires a single window", "canvas");
+   engine::check_render_compat(
+       s.geometry, s.wplan,
+       {.has_dwd_adapter = !opts.dwd_adapter.empty(),
+diff --git a/native/src/models/h3/pipeline/inpaint.cpp b/native/src/models/h3/pipeline/inpaint.cpp
+--- a/native/src/models/h3/pipeline/inpaint.cpp
++++ b/native/src/models/h3/pipeline/inpaint.cpp
+@@ -53,6 +53,15 @@
+   if ((eff.width || eff.height) && (eff.width != next.width || eff.height != next.height))
+     throw engine::ValidationError(std::format("inpaint: requested {}x{}, latent --canvas is {}x{}",
+                                               eff.width, eff.height, next.width, next.height), "size");
++  if (const auto it = st.metadata().find("h3_handoff"); it != st.metadata().end()) {
++    if (it->second != "keyframe-v1" || t != 2 || info.dtype != Dtype::f32 ||
++        eff.frames <= next.frames || eff.width != next.width || eff.height != next.height ||
++        !opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty() ||
++        opts.pack.denoise != 1.f || opts.window_frames > 0)
++      throw engine::ValidationError("handoff: incompatible H3 tail, size or window", "canvas");
++    next.is_tail = true;
++    next.frames = engine::round_up_frames(eff.frames);
++  }
+   if (eff.frames != 0 && (eff.frames == 1 ? 1 : engine::round_up_frames(eff.frames)) != next.frames)
+     throw engine::ValidationError(std::format("inpaint: requested {} frames, latent --canvas has {}",
+                                               eff.frames, next.frames), "frames");
+diff --git a/native/src/models/h3/pipeline/internal.h b/native/src/models/h3/pipeline/internal.h
+--- a/native/src/models/h3/pipeline/internal.h
++++ b/native/src/models/h3/pipeline/internal.h
+@@ -40,6 +40,7 @@
+ };
+ 
+ struct CanvasState {
++  bool is_tail = false;
+   bool active = false;
+   int frames = 0, width = 0, height = 0;
+   engine::inpaint::CropPlan crop_plan;

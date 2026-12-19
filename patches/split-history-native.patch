@@ -1,0 +1,58 @@
+--- a/native/src/models/h3/pipeline.cpp
++++ b/native/src/models/h3/pipeline.cpp
+@@ -1,3 +1,4 @@
++#include <cmath>
+ #include "models/h3/pipeline.h"
+ #include "models/h3/pipeline/internal.h"
+ 
+@@ -534,7 +535,50 @@
+       if (!stages.empty()) prep_guard = ensure_codecs().prefetch(stages, model_.resident_blocks < model::block_count ? 2 : 4);
+     }
+ 
++    // The public canvas always contains the real boundary. A second, optional
++    // tensor is only a conditioning input. No additional temporal positions.
++    std::vector<float> boundary;
++    const int pitch = s.request.video_t * 40 * 24;
++    constexpr int prefix = 7 * 40 * 24;
++    if (!in.request && !options_.canvas.empty() && os::env_var("H3_SPLIT_HISTORY") == "1" &&
++        parse::ascii_lower(options_.canvas.extension().string()) == ".safetensors") {
++      const auto start = Clock::now();
++      const Safetensors st(options_.canvas);
++      if (st.has("h3_read_v1")) {
++        auto& r = s.request;
++        const auto it = st.metadata().find("h3_live_prefix_v1");
++        if (it == st.metadata().end() || it->second != "7" || r.video_h != 40 || r.video_w != 24 ||
++            (r.video_t != 27 && r.video_t != 32 && r.video_t != 37 && r.video_t != 42) ||
++            r.clean_video.size() != size_t(24*pitch) || r.mask_video.size() != r.clean_video.size() ||
++            r.sigmas.empty() || r.sigmas.front() != 1.f)
++          throw std::runtime_error("invalid split history window");
++        expect_tensor(st, "h3_read_v1", Dtype::f32, {24,7,40,24});
++        auto read = read_as<float>(st, "h3_read_v1");
++        if (!std::ranges::all_of(read, [](float x) { return std::isfinite(x); }))
++          throw std::runtime_error("invalid split history values");
++        boundary.resize(24 * prefix);
++        for (int c = 0; c < 24; ++c) {
++          for (int j = 0; j < pitch; ++j)
++            if (r.mask_video[c*pitch+j] != (j < prefix ? 0.f : 1.f))
++              throw std::runtime_error("invalid split history mask");
++          auto* actual = r.clean_video.data() + c*pitch;
++          std::copy_n(actual, prefix, boundary.data()+c*prefix);
++          std::copy_n(read.data()+c*prefix, prefix, actual);
++        }
++        log("split_in", std::format("t={} ms={:.4f}", r.video_t, since_ms(start)));
++      }
++    }
+     model::Result dit_result = run_dit(s, in, stream, out);
++    if (!boundary.empty()) {
++      const auto start = Clock::now();
++      if (dit_result.video.size() != size_t(24*pitch))
++        throw std::runtime_error("invalid split history result");
++      for (int c = 0; c < 24; ++c) {
++        std::copy_n(boundary.data()+c*prefix, prefix, dit_result.video.data()+c*pitch);
++        std::copy_n(boundary.data()+c*prefix, prefix, s.request.clean_video.data()+c*pitch);
++      }
++      log("split_out", std::format("ms={:.4f}", since_ms(start)));
++    }
+     // Decode and hand off the same adjusted tensor. The frozen prefix is read-only.
+     if (s.canvas.anchor_strength > 0) {
+       const auto start = Clock::now();

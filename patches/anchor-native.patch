@@ -1,0 +1,168 @@
+diff --git a/apps/tela/render_spec.h b/apps/tela/render_spec.h
+--- a/apps/tela/render_spec.h
++++ b/apps/tela/render_spec.h
+@@ -48,6 +48,7 @@
+   engine::VideoEncodeOptions video_encode{};
+   bool has_crf = false;
+   std::string tail_path;
++  bool capture_anchor = false;
+ };
+ 
+ struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
+diff --git a/apps/tela/serve/routes.cpp b/apps/tela/serve/routes.cpp
+--- a/apps/tela/serve/routes.cpp
++++ b/apps/tela/serve/routes.cpp
+@@ -579,6 +579,7 @@
+   rec->spec.out = rec->output_path.string();
+   if (req.get_header_value("X-H3-Tail") == "7")
+     rec->spec.tail_path = rec->spec.out + ".tail.safetensors";
++  rec->spec.capture_anchor = req.get_header_value("X-H3-Anchor") == "capture";
+ 
+   const auto reply = s.enqueue_video(rec);
+   if (!reply) {
+diff --git a/apps/tela/serve/http.cpp b/apps/tela/serve/http.cpp
+--- a/apps/tela/serve/http.cpp
++++ b/apps/tela/serve/http.cpp
+@@ -1,5 +1,6 @@
+ #include "serve/internal.h"
+ #include "core/safetensors.h"
++#include "models/h3/live_anchor.h"
+ 
+ #include "engine/options.h"
+ #include "engine/pipeline.h"
+@@ -173,7 +174,12 @@
+       std::copy_n(out.latent + ((i + 1) * t - keep) * hw, keep * hw, tail.data() + i * keep * hw);
+     const TensorView view{Dtype::f32, {c, keep, h, w},
+                           reinterpret_cast<const std::byte*>(tail.data()), tail.size() * sizeof(float)};
+-    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}});
++    std::vector<std::pair<std::string, std::string>> metadata;
++    if (job.capture_anchor) {
++      const auto ref = live_anchor::measure({out.latent, out.latent_floats}, t);
++      metadata.emplace_back("h3_anchor_v1", nlohmann::json(ref).dump());
++    }
++    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}}, metadata);
+   }
+   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+   double dit_ms = 0.0;
+diff --git a/src/models/h3/live_anchor.h b/src/models/h3/live_anchor.h
+new file mode 100644
+--- /dev/null
++++ b/src/models/h3/live_anchor.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <span>
++#include <stdexcept>
++#include <utility>
++
++namespace h3::live_anchor {
++
++constexpr int channels = 24, history = 7;
++using Reference = std::array<std::pair<float, float>, channels>;
++
++inline Reference measure(std::span<const float> video, int t) {
++  if (t <= history || video.empty() || video.size() % (channels * t))
++    throw std::runtime_error("invalid anchor geometry");
++  const auto plane = video.size() / (channels * t);
++  const auto n = (t - history) * plane;
++  Reference result;
++  for (int c = 0; c < channels; ++c) {
++    double sum = 0, squares = 0;
++    for (float x : video.subspan((c * t + history) * plane, n)) {
++      sum += x;
++      squares += double(x) * x;
++    }
++    const auto mean = float(sum / n);
++    const auto sd = float(std::sqrt(std::max(0., squares - sum * sum / n) / (n - 1)));
++    if (!std::isfinite(mean) || !std::isfinite(sd))
++      throw std::runtime_error("non-finite anchor statistics");
++    result[c] = {mean, sd};
++  }
++  return result;
++}
++
++inline void apply(std::span<float> video, int t, const Reference& ref, float strength) {
++  if (!(strength >= 0 && strength <= 1)) throw std::runtime_error("invalid anchor strength");
++  const auto current = measure(video, t);
++  const auto plane = video.size() / (channels * t);
++  for (int c = 0; c < channels; ++c) {
++    const auto [mu, sd] = current[c];
++    const auto [target, spread] = ref[c];
++    if (!std::isfinite(target) || !std::isfinite(spread) || spread < 0)
++      throw std::runtime_error("invalid anchor reference");
++    const float gain = std::clamp(spread / std::max(sd, 1e-5f), .82f, 1.15f);
++    for (int k = history; k < t; ++k) {
++      const float weight = strength * std::min(1.f, (1 + k - history) / 10.f);
++      for (float& x : video.subspan((c * t + k) * plane, plane))
++        x += weight * ((x - mu) * gain + target - x);
++    }
++  }
++}
++
++}  // namespace h3::live_anchor
+diff --git a/src/models/h3/pipeline.cpp b/src/models/h3/pipeline.cpp
+--- a/src/models/h3/pipeline.cpp
++++ b/src/models/h3/pipeline.cpp
+@@ -535,6 +535,13 @@
+     }
+ 
+     model::Result dit_result = run_dit(s, in, stream, out);
++    // Decode and hand off the same adjusted tensor. The frozen prefix is read-only.
++    if (s.canvas.anchor_strength > 0) {
++      const auto start = Clock::now();
++      live_anchor::apply(dit_result.video, s.request.video_t, s.canvas.anchor_ref, s.canvas.anchor_strength);
++      log("anchor", std::format("strength={} t={} history=7 ramp=10 elapsed_ms={:.3f}",
++                                s.canvas.anchor_strength, s.request.video_t, since_ms(start)));
++    }
+     engine::Decoded decoded;
+     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
+ 
+diff --git a/src/models/h3/pipeline/internal.h b/src/models/h3/pipeline/internal.h
+--- a/src/models/h3/pipeline/internal.h
++++ b/src/models/h3/pipeline/internal.h
+@@ -4,6 +4,7 @@
+ #include "engine/inpaint.h"
+ #include "engine/pipeline.h"
+ #include "models/h3/cache.h"
++#include "models/h3/live_anchor.h"
+ #include "models/h3/dit.h"
+ #include "models/h3/dit_sampler.h"
+ #include "models/h3/options.h"
+@@ -46,6 +47,8 @@
+   std::vector<std::uint8_t> orig_rgb, render_rgb;
+   std::vector<float> orig_mask, render_mask, audio;
+   engine::Canvas encoded;
++  float anchor_strength = 0;
++  live_anchor::Reference anchor_ref{};
+ };
+ 
+ struct RenderState {
+diff --git a/src/models/h3/pipeline/inpaint.cpp b/src/models/h3/pipeline/inpaint.cpp
+--- a/src/models/h3/pipeline/inpaint.cpp
++++ b/src/models/h3/pipeline/inpaint.cpp
+@@ -8,6 +8,7 @@
+ #include "models/h3/video_vae.h"
+ #include "models/h3/video_vae_config.h"
+ 
++#include <nlohmann/json.hpp>
+ #include <algorithm>
+ #include <cmath>
+ #include <format>
+@@ -72,6 +73,14 @@
+   if (const auto it = st.metadata().find("h3_live_prefix_v1"); it != st.metadata().end()) {
+     const int keep = it->second == "7" ? 7 : it->second == "2" ? 2 : 0;
+     if (!keep || keep >= t) throw engine::ValidationError("invalid H3 prefix", "canvas");
++    if (const auto anchor = st.metadata().find("h3_anchor_v1"); anchor != st.metadata().end()) {
++      const auto data = nlohmann::json::parse(anchor->second);
++      next.anchor_strength = data.at("strength").get<float>();
++      if (keep != live_anchor::history || data.at("reference").size() != live_anchor::channels ||
++          !(next.anchor_strength >= 0 && next.anchor_strength <= 1))
++        throw engine::ValidationError("invalid H3 anchor", "canvas");
++      next.anchor_ref = data.at("reference").get<live_anchor::Reference>();
++    }
+     next.encoded.mask.assign(count, 1.f);
+     for (int i = 0; i < model::latent_channels; ++i)
+       std::fill_n(next.encoded.mask.data() + i * t * h * w, keep * h * w, 0.f);

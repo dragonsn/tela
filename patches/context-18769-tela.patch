@@ -1,0 +1,142 @@
+diff --git a/native/apps/tela/render_spec.h b/native/apps/tela/render_spec.h
+--- a/native/apps/tela/render_spec.h
++++ b/native/apps/tela/render_spec.h
+@@ -47,6 +47,7 @@
+   std::uint64_t seed = 0;
+   engine::VideoEncodeOptions video_encode{};
+   bool has_crf = false;
++  std::string tail_path;
+ };
+ 
+ struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
+diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
+--- a/native/apps/tela/serve/http.cpp
++++ b/native/apps/tela/serve/http.cpp
+@@ -1,4 +1,5 @@
+ #include "serve/internal.h"
++#include "core/safetensors.h"
+ 
+ #include "engine/options.h"
+ #include "engine/pipeline.h"
+@@ -160,6 +161,20 @@
+   h3_output_spec ospec{};
+   h3_get_output_spec(st.engine, &ospec);
+   const auto io0 = Clock::now();
++  if (!job.tail_path.empty()) {
++    constexpr int keep = 7;
++    const auto [fps, c, t, h, w, family] = ospec;
++    const size_t hw = size_t(h) * w;
++    if (!out.latent || c != 24 || t < keep || h <= 0 || w <= 0 ||
++        out.latent_floats != size_t(c) * t * hw)
++      throw std::runtime_error("H3 latent output missing or unexpected geometry");
++    std::vector<float> tail(c * keep * hw);
++    for (int i = 0; i < c; ++i)
++      std::copy_n(out.latent + ((i + 1) * t - keep) * hw, keep * hw, tail.data() + i * keep * hw);
++    const TensorView view{Dtype::f32, {c, keep, h, w},
++                          reinterpret_cast<const std::byte*>(tail.data()), tail.size() * sizeof(float)};
++    write_safetensors(job.tail_path, std::vector<std::pair<std::string, TensorView>>{{"video", view}});
++  }
+   write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
+   double dit_ms = 0.0;
+   for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+diff --git a/native/apps/tela/serve/internal.h b/native/apps/tela/serve/internal.h
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -31,6 +31,7 @@
+ struct ArtifactFile {
+   std::filesystem::path path;
+   std::uint64_t bytes = 0;
++  std::shared_ptr<ArtifactFile> latent_tail;
+   ArtifactFile() = default;
+   explicit ArtifactFile(std::filesystem::path p, std::uint64_t sz = 0) : path(std::move(p)), bytes(sz) {}
+   ~ArtifactFile() noexcept {
+diff --git a/native/apps/tela/serve/jobs.cpp b/native/apps/tela/serve/jobs.cpp
+--- a/native/apps/tela/serve/jobs.cpp
++++ b/native/apps/tela/serve/jobs.cpp
+@@ -270,11 +270,15 @@
+     };
+     try {
+       if (!backend.render) throw std::runtime_error("render backend not configured");
++      std::shared_ptr<ArtifactFile> tail;
++      if (!rec->spec.tail_path.empty()) tail = std::make_shared<ArtifactFile>(rec->spec.tail_path);
+       RenderResult res = backend.render(rec->spec, on_progress);
+       renders.fetch_add(1, std::memory_order_relaxed);
+       std::error_code sz_ec;
+       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
+-      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz), std::nullopt);
++      auto file = std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz);
++      file->latent_tail = std::move(tail);
++      finish(std::move(res), std::move(file), std::nullopt);
+     } catch (const std::exception& e) { finish(std::nullopt, nullptr, e.what()); }
+     catch (...) { finish(std::nullopt, nullptr, std::string("unknown render error")); }
+     rec->temp_inputs.clear();
+diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
+--- a/native/apps/tela/serve/routes.cpp
++++ b/native/apps/tela/serve/routes.cpp
+@@ -577,6 +577,8 @@
+   rec->created_at = unix_now();
+   rec->output_path = s.work_dir / (rec->id + ".mp4");
+   rec->spec.out = rec->output_path.string();
++  if (req.get_header_value("X-H3-Tail") == "7")
++    rec->spec.tail_path = rec->spec.out + ".tail.safetensors";
+ 
+   const auto reply = s.enqueue_video(rec);
+   if (!reply) {
+@@ -715,6 +717,14 @@
+       if (p.size() > 19 && p.starts_with("/v1/videos/") && p.ends_with("/content")) {
+         if (req.has_param("variant")) {
+           const std::string v = ascii_lower(req.get_param_value("variant"));
++          if (v == "h3-tail") {
++            const std::string id(std::string_view(p).substr(11, p.size() - 19));
++            auto lookup = get_video_artifact(id);
++            if (lookup.file && lookup.file->latent_tail)
++              stream_artifact(res, lookup.file->latent_tail, "application/x-safetensors", id + ".safetensors");
++            else send_json(res, 404, openai_error(404, "tail unavailable"));
++            return;
++          }
+           if (!v.empty() && v != "video") throw BadRequest("unsupported variant '" + v + "'", "variant");
+         }
+         const std::string id(std::string_view(p).substr(11, p.size() - 19));
+diff --git a/native/src/models/h3/pipeline/inpaint.cpp b/native/src/models/h3/pipeline/inpaint.cpp
+--- a/native/src/models/h3/pipeline/inpaint.cpp
++++ b/native/src/models/h3/pipeline/inpaint.cpp
+@@ -68,6 +68,14 @@
+     throw engine::ValidationError("inpaint: latent --canvas element count mismatch", "canvas");
+   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
+     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
++  // Only opt-in canvases carry a prefix. No external pixel mask or RGB composite.
++  if (const auto it = st.metadata().find("h3_live_prefix_v1"); it != st.metadata().end()) {
++    const int keep = it->second == "7" ? 7 : it->second == "2" ? 2 : 0;
++    if (!keep || keep >= t) throw engine::ValidationError("invalid H3 prefix", "canvas");
++    next.encoded.mask.assign(count, 1.f);
++    for (int i = 0; i < model::latent_channels; ++i)
++      std::fill_n(next.encoded.mask.data() + i * t * h * w, keep * h * w, 0.f);
++  }
+   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+   next.active = true;
+   return next;
+diff --git a/native/src/kernels/attn/chunked.cu b/native/src/kernels/attn/chunked.cu
+--- a/native/src/kernels/attn/chunked.cu
++++ b/native/src/kernels/attn/chunked.cu
+@@ -810,7 +810,7 @@
+   dispatch_dense_path(ctx.path, [&](auto tag) {
+     constexpr Path P = decltype(tag)::value;
+     auto run = [&](auto reuse_v_scale) {
+-      dense_scatter_kernel<P, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
++      dense_scatter_kernel<decltype(tag)::value, decltype(reuse_v_scale)::value, is_tail><<<grid, warps * 32, 0, stream>>>(
+           src, is_tail ? nullptr : ctx.q_norm, is_tail ? nullptr : ctx.k_norm, is_tail ? nullptr : ctx.rope,
+           is_tail ? 0.f : ctx.eps, start_row, count, ctx.rows, ctx.queries, ctx.heads, ctx.total_heads,
+           ctx.head_offset, ctx.tiles, ctx.dense_inv, ctx.ops, ctx.v_bf16_tmp, ctx.v_peak_next);
+diff --git a/native/src/kernels/moe/wgemm.cu b/native/src/kernels/moe/wgemm.cu
+--- a/native/src/kernels/moe/wgemm.cu
++++ b/native/src/kernels/moe/wgemm.cu
+@@ -505,8 +505,8 @@
+   H3_CHECK(grid_y <= 65535u, std::string(tag) + ": signmag GEMM grid.y exceeds 65535");
+   const dim3 grid(static_cast<unsigned>(grid_x), grid_y);
+   auto run_cfg = [&](auto rsh_c) {
+-    constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
+     dispatch_bool(tr == 32, [&](auto tr32_c) {
++      constexpr bool k_rsh = std::decay_t<decltype(rsh_c)>::value;
+       constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 64;
+       constexpr int k_smem = 2 * (k_tm * k_sm_bk + k_tn * k_sm_wstride);
+       configure_smem<signmag_grouped_kernel<k_dir, k_tm, k_rsh>>(k_smem);

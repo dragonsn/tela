@@ -1,0 +1,72 @@
+diff --git a/src/models/h3/pack.cpp b/src/models/h3/pack.cpp
+--- a/src/models/h3/pack.cpp
++++ b/src/models/h3/pack.cpp
+@@ -589,6 +589,22 @@
+     } else {
+       r.clean_audio.assign(audio_floats, 0.f);
+       r.mask_audio.clear();
++      // Opt-in live continuation only. Avoid generating speech in the
++      // discarded video prefix. Audio latents run at 40 Hz, video at 24.
++      if (eff_audio == AudioMode::generate && e.canvas.quiet_prefix_frames > 0) {
++        const int ticks = (e.canvas.quiet_prefix_frames * 40 + 23) / 24;
++        const auto& quiet = e.sound.target;
++        if (ticks >= r.audio_t || ticks > quiet.steps ||
++            quiet.latent.size() != std::size_t(audio_in * audio_streams) * quiet.steps)
++          fail("pack: invalid audio prefix length");
++        r.mask_audio.assign(audio_floats, 1.f);
++        for (int c = 0; c < audio_in * audio_streams; ++c) {
++          const auto offset = std::size_t(c) * r.audio_t;
++          std::fill_n(r.mask_audio.begin() + offset, ticks, 0.f);
++          for (int i = 0; i < ticks; ++i)
++            r.clean_audio[offset + i] = r.audio_scale * quiet.latent[std::size_t(c) * quiet.steps + i];
++        }
++      }
+     }
+   }
+   r.sigmas = (settings.denoise < 1.f - 1e-6f)
+diff --git a/src/models/h3/pipeline/encode.cpp b/src/models/h3/pipeline/encode.cpp
+--- a/src/models/h3/pipeline/encode.cpp
++++ b/src/models/h3/pipeline/encode.cpp
+@@ -338,6 +338,14 @@
+   if (s.canvas.active || !s.refmod_blocks.empty()) {
+     augmented = cond.source();
+     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
++    if (augmented->canvas.quiet_prefix_frames && s.geometry.audio_t > 0 &&
++        s.eff_pack.audio_mode == engine::AudioMode::generate) {
++      // A zero latent decodes to noise. Encode actual silence, without
++      // adding a voice reference or changing the cached conditioning.
++      const std::vector<float> silence(32000, 0.f);
++      auto [latent, ticks] = codecs.encode_audio_ref(silence.data(), 32000, 1, 32000, model.arena, stream);
++      augmented->sound.target = {std::move(latent), ticks};
++    }
+     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
+     src_encoded = &*augmented;
+   }
+diff --git a/src/models/h3/pipeline/inpaint.cpp b/src/models/h3/pipeline/inpaint.cpp
+--- a/src/models/h3/pipeline/inpaint.cpp
++++ b/src/models/h3/pipeline/inpaint.cpp
+@@ -75,6 +75,13 @@
+     next.encoded.mask.assign(count, 1.f);
+     for (int i = 0; i < model::latent_channels; ++i)
+       std::fill_n(next.encoded.mask.data() + i * t * h * w, keep * h * w, 0.f);
++    if (const auto quiet = st.metadata().find("h3_live_quiet_v1"); quiet != st.metadata().end()) {
++      if (keep != 7 || quiet->second != "22")
++        throw engine::ValidationError("invalid H3 audio prefix", "canvas");
++      next.encoded.quiet_prefix_frames = 22;
++    }
++    log("inpaint", std::format("h3_live_prefix_v1={} frozen_steps={} canvas_t={} frames={} quiet_prefix_frames={}",
++                               it->second, keep, t, next.frames, next.encoded.quiet_prefix_frames));
+   }
+   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+   next.active = true;
+diff --git a/src/models/h3/stages.h b/src/models/h3/stages.h
+--- a/src/models/h3/stages.h
++++ b/src/models/h3/stages.h
+@@ -89,6 +89,7 @@
+   std::vector<float> latent;
+   std::vector<float> mask;
+   int t = 0, h = 0, w = 0;
++  int quiet_prefix_frames = 0;
+   bool empty() const noexcept { return latent.empty(); }
+ };
+ struct RefModBlock {
