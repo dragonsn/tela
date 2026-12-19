@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "plan/step_trace.h"
 #include "models/h3/dit.h"
 #include "models/h3/hessian_h3.h"
 #include "models/h3/dit_sampler.h"
@@ -239,6 +240,9 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   const int g_dim = g_heads * head_dim;
   const bool unaliased = G > 1;
   const bool is_dense = plan::is_dense_step(attention, at);
+  if (at.block == 0 && step_trace::sink)
+    step_trace::sink->push_back({at.step + 1, at.steps, at.layout->rows, attention.min_rows,
+                                attention.topk, attention.warmup, !is_dense});
 
   __nv_bfloat16* reuse_store =
       rows.reuse == attn::Reuse::store ? model.plan.cache->acquire_store(at.block, stream) : nullptr;
@@ -393,6 +397,9 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+  if (at.block == 0 && step_trace::sink)
+    step_trace::sink->push_back({at.step + 1, at.steps, at.layout->rows, attention.min_rows,
+                                attention.topk, attention.warmup, plan.keys != attn::Keys::all});
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
 }

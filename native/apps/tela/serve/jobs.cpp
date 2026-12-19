@@ -1,4 +1,5 @@
 #include "serve/internal.h"
+#include "plan/step_trace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,7 @@ nlohmann::json format_video_job(const VideoRecord& rec) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
                  {"decode_ms", rec.result->decode_ms}, {"io_ms", rec.result->io_ms}, {"cache_hit", rec.result->cache_hit}};
+    if (!rec.attention_steps.empty()) j["tela"]["attention_steps"] = rec.attention_steps;
   }
   return j;
 }
@@ -251,6 +253,7 @@ void serve_detail::ServerCore::run_video_worker() {
       { std::lock_guard<std::mutex> lk(jobs_mu); if (rec->status == VideoJobStatus::in_progress) { rec->progress = std::clamp(pct, 1, 99); ++rec->version; } }
       events_cv.notify_all();
     };
+    step_trace::Capture trace;
     auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
@@ -258,6 +261,11 @@ void serve_detail::ServerCore::run_video_worker() {
           rec->status = VideoJobStatus::failed;
           rec->error = err ? std::move(*err) : std::string("cancelled");
         } else {
+          for (const auto& x : trace.samples) {
+            rec->attention_steps.push_back({{"step", x.step}, {"steps", x.steps}, {"rows", x.rows},
+                                            {"min_rows", x.min_rows}, {"topk", x.topk},
+                                            {"warmup", x.warmup}, {"sparse", x.sparse}});
+          }
           rec->artifact = std::move(art), rec->result = std::move(res);
           rec->status = VideoJobStatus::completed, rec->progress = 100;
         }

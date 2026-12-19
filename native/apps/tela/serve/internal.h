@@ -54,6 +54,7 @@ enum class DeleteResult : std::uint8_t { ok, not_found, conflict };
 struct ArtifactLookup { enum class Status : std::uint8_t { ok, not_found, not_ready } status = Status::not_found; std::shared_ptr<ArtifactFile> file; };
 
 struct VideoRecord {
+  nlohmann::json attention_steps;
   std::string id, model, size_label;
   VideoJobStatus status = VideoJobStatus::queued;
   int progress = 0;
