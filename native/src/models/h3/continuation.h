@@ -9,5 +9,7 @@ void save(const std::filesystem::path& path, const model::Request& request, cons
           std::uint64_t seed);
 void load(const std::filesystem::path& path, model::Request& request);
 void trim(engine::Decoded& decoded);
+void append_live(engine::Decoded& out, const engine::Decoded& clip, int frames);
+void trim_live_latent(std::vector<float>& video, int& t, int frames);
 
 }

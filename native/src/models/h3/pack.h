@@ -52,6 +52,12 @@ struct WindowSchedule {
   int release_frames = -1;  // Negative retains the original audio carry policy.
 };
 
+inline constexpr int live_history = 7;
+inline constexpr int live_overlap = 22;
+inline constexpr int live_ticks = 37;
+
+int live_extent(int frames, int window_frames);
+std::vector<float> quiet_canvas(const AudioTrack& quiet, int length, int ticks, float scale);
 int snap_window_tokens(int frames);
 int snap_carry_tokens(int frames);
 WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool has_guide);

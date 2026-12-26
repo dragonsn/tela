@@ -50,10 +50,12 @@ struct ContextWindow {
   PinSpan pin_video;
   PinSpan pin_audio;
   int audio_release = 0;
+  std::vector<float> quiet_audio;
 };
 
 plan::Settings windowed_attention(plan::Settings attention) noexcept;
 
+Result live_window(const Result& src, const Request& base, const ContextWindow& win, std::size_t index);
 Request make_window_request(const Request& base, const ContextWindow& win);
 Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 

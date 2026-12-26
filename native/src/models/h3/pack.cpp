@@ -593,17 +593,10 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
       // discarded video prefix. Audio latents run at 40 Hz, video at 24.
       if (eff_audio == AudioMode::generate && e.canvas.quiet_prefix_frames > 0) {
         const int ticks = (e.canvas.quiet_prefix_frames * 40 + 23) / 24;
-        const auto& quiet = e.sound.target;
-        if (ticks >= r.audio_t || ticks > quiet.steps ||
-            quiet.latent.size() != std::size_t(audio_in * audio_streams) * quiet.steps)
-          fail("pack: invalid audio prefix length");
+        r.clean_audio = quiet_canvas(e.sound.target, r.audio_t, ticks, r.audio_scale);
         r.mask_audio.assign(audio_floats, 1.f);
-        for (int c = 0; c < audio_in * audio_streams; ++c) {
-          const auto offset = std::size_t(c) * r.audio_t;
-          std::fill_n(r.mask_audio.begin() + offset, ticks, 0.f);
-          for (int i = 0; i < ticks; ++i)
-            r.clean_audio[offset + i] = r.audio_scale * quiet.latent[std::size_t(c) * quiet.steps + i];
-        }
+        for (int c = 0; c < audio_in * audio_streams; ++c)
+          std::fill_n(r.mask_audio.begin() + std::size_t(c) * r.audio_t, ticks, 0.f);
       }
     }
   }
@@ -770,6 +763,27 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
   return r;
 }
 
+int live_extent(int frames, int window_frames) {
+  if (window_frames < 39 || (window_frames - 5) % 17 || frames <= window_frames)
+    throw std::runtime_error("h3live needs multiple windows of 17j+5 frames (minimum 39)");
+  const auto stride = std::int64_t(window_frames - live_overlap);
+  const auto extent = window_frames + (1 + (frames - window_frames - 1) / stride) * stride;
+  if (extent > std::numeric_limits<int>::max()) throw std::runtime_error("h3live duration too large");
+  return int(extent);
+}
+
+std::vector<float> quiet_canvas(const AudioTrack& quiet, int length, int ticks, float scale) {
+  constexpr int lanes = model::audio_in * model::audio_streams;
+  if (ticks <= 0 || ticks >= length || ticks > quiet.steps ||
+      quiet.latent.size() != std::size_t(lanes) * quiet.steps)
+    throw std::runtime_error("pack: invalid audio prefix length");
+  std::vector<float> clean(std::size_t(lanes) * length);
+  for (int c = 0; c < lanes; ++c)
+    for (int i = 0; i < ticks; ++i)
+      clean[std::size_t(c) * length + i] = scale * quiet.latent[std::size_t(c) * quiet.steps + i];
+  return clean;
+}
+
 int snap_window_tokens(int frames) {
   const int j = std::max(2, (frames - 5 + 8) / 17);
   return 5 * j + 2;
@@ -785,6 +799,8 @@ WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool
   switch (blend.mode) {
     case WindowBlendMode::average:
       return {0, 0};
+    case WindowBlendMode::h3live:
+      return {n, live_history};
     case WindowBlendMode::pin:
       return {n, blend.carry_frames > 0 ? snap_carry_tokens(blend.carry_frames) : 0};
     case WindowBlendMode::warmup: {

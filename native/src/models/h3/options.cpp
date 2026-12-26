@@ -156,13 +156,15 @@ int parse_carry_frames(std::string_view key, std::string_view value, std::string
 }
 
 void apply_window_blend(Options& options, std::string_view key, std::string_view value) {
-  if (value.empty()) fail(key, value, "wanted auto, average, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
+  if (value.empty()) fail(key, value, "wanted auto, average, h3live, pin[:carry_frames], or warmup[:steps[:carry_frames]]");
   const std::vector<std::string_view> parts = split(value, ':');
   const std::string mode = ascii_lower(parts[0]);
   engine::WindowBlend wb{};
   if (mode == "auto" || mode == "average") {
     if (parts.size() > 1) fail(key, value, mode + " takes no parameters");
     wb.mode = mode == "auto" ? engine::WindowBlendMode::auto_ : engine::WindowBlendMode::average;
+  } else if (mode == "h3live" && parts.size() == 1) {
+    wb.mode = engine::WindowBlendMode::h3live;
   } else if (mode == "pin") {
     if (parts.size() > 2) fail(key, value, "wanted pin[:carry_frames]");
     wb.mode = engine::WindowBlendMode::pin;

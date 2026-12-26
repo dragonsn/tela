@@ -46,7 +46,7 @@ inline std::string usage_text() {
       "vram:  --vram-budget <auto|3gb|4gb|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--ram-budget <auto|<GiB>gb|<MiB>mb>] [--spill-dir <dir>] [--gpu-limit <10..100[%]|off|auto>] [--qkv-chunk <auto|off|N>] [--preload-codecs on|off]\n"
       "       [--save-latent <path>] [--context-latent <path>]\n"
       "       [--window-drop-tail <17*n>] [--window-audio-context default|seam] [--window-audio-release <frames>]\n"
-      "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin[:carry]|warmup[:steps[:carry]]]\n"
+      "       [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|h3live|pin[:carry]|warmup[:steps[:carry]]]\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/) using --name / $TELA_OUTPUT_NAME; never overwrites unless TELA_OVERWRITE=1\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "       --preview-scale <0.5..4> (default 1: scale live preview and final Kitty image)\n"

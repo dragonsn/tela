@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace h3::continuation {
 namespace {
@@ -78,6 +79,43 @@ void load(const std::filesystem::path& path, model::Request& r) {
   pin(read_as<float>(file, "video"), t * hw, r.clean_video, r.mask_video, r.video_t * hw, k_history * hw, 1.f);
   pin(read_as<float>(file, "audio"), a, r.clean_audio, r.mask_audio, r.audio_t,
       engine::window_audio_ticks(k_history), r.audio_scale / scale);
+}
+
+void trim_live_latent(std::vector<float>& video, int& t, int frames) {
+  const int keep = engine::latent_frames(engine::round_up_frames(frames));
+  if (keep == t) return;
+  if (keep <= 0 || keep > t || video.empty() || video.size() % (std::size_t(model::latent_channels) * t))
+    throw std::runtime_error("invalid live latent extent");
+  const auto pitch = video.size() / model::latent_channels;
+  const auto width = pitch / t * keep;
+  for (int c = 1; c < model::latent_channels; ++c)
+    std::memmove(video.data() + c * width, video.data() + c * pitch, width * sizeof(float));
+  video.resize(model::latent_channels * width);
+  t = keep;
+}
+
+void append_live(engine::Decoded& out, const engine::Decoded& clip, int frames) {
+  const int skip = out.frame_count ? engine::live_overlap : 0;
+  const int take = std::min(clip.frame_count - skip, frames - out.frame_count);
+  const auto pixels = std::size_t(clip.width) * clip.height * 3;
+  const auto samples = [&](int count) { return (std::size_t(count) * clip.audio_rate + 12) / 24 * 2; };
+  if (take <= 0 || !pixels || !clip.audio_rate || clip.frames.size() < pixels * (skip + take) ||
+      clip.audio.size() <= samples(skip) || (skip && (out.width != clip.width || out.height != clip.height ||
+                                                     out.audio_rate != clip.audio_rate)))
+    throw std::runtime_error("invalid live window output");
+  if (!skip) {
+    out.width = clip.width, out.height = clip.height, out.audio_rate = clip.audio_rate;
+    out.vae_label = clip.vae_label;
+    out.frames.reserve(pixels * frames);
+    out.audio.reserve(samples(frames));
+  }
+  out.frames.insert(out.frames.end(), clip.frames.begin() + skip * pixels, clip.frames.begin() + (skip + take) * pixels);
+  const auto count = samples(out.frame_count + take) - samples(out.frame_count);
+  const auto start = samples(skip);
+  const auto end = std::min(start + count, clip.audio.size());
+  out.audio.insert(out.audio.end(), clip.audio.begin() + start, clip.audio.begin() + end);
+  out.frame_count += take;
+  out.audio.resize(samples(out.frame_count));
 }
 
 void trim(engine::Decoded& d) {

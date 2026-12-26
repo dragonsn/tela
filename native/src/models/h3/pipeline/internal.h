@@ -58,6 +58,7 @@ struct RenderState {
   plan::Settings eff_attn;
   model::Request request;
   engine::Geometry geometry;
+  int live_frames = 0;
   engine::WindowPlan wplan;
   engine::WindowSchedule window_schedule;
   engine::WindowPackContext wpacked;

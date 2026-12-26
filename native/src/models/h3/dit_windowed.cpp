@@ -370,8 +370,13 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
     return !prev_pin.empty() ? (prev_begin + prev_pin.begin) : (prev_begin + commit);
   };
   int prev_owned_v = 0, prev_owned_a = 0;
+  const bool live = !windows.back().quiet_audio.empty();
   for (std::size_t wi = 0; wi < windows.size(); ++wi) {
     const ContextWindow& w = windows[wi];
+    if ((!w.quiet_audio.empty()) != (live && wi > 0) ||
+        (!w.quiet_audio.empty() && (w.quiet_audio.size() != ctx.win_a_floats || w.pin_audio.empty() ||
+                                    seq_steps != ctx.steps || ctx.audio_forced)))
+      throw std::runtime_error("sampler: inconsistent live audio windows");
     if (w.video_len != ctx.win_t || w.audio_len != ctx.win_audio_t)
       throw std::runtime_error("sampler: all context windows must have identical video/audio dimensions");
     if (int(w.video_weights.size()) != ctx.win_t || int(w.audio_weights.size()) != ctx.win_audio_t)
@@ -389,7 +394,7 @@ void validate_windows(const Model& model, const Request& base, std::span<const C
           (w.video_begin + w.pin_video.begin < prev_valid_begin(prev.video_begin, prev.video_len, prev.pin_video, prev_owned_v) ||
            w.video_begin + w.pin_video.end > prev.video_begin + prev.video_len))
         throw std::runtime_error("sampler: video carry pin exceeds previous window valid span");
-      if (w.audio_len > 0 && !ctx.audio_forced && !w.pin_audio.empty() &&
+      if (w.audio_len > 0 && w.quiet_audio.empty() && !ctx.audio_forced && !w.pin_audio.empty() &&
           (w.audio_begin + w.pin_audio.begin < prev_valid_begin(prev.audio_begin, prev.audio_len, prev.pin_audio, prev_owned_a) ||
            w.audio_begin + w.pin_audio.end > prev.audio_begin + prev.audio_len))
         throw std::runtime_error("sampler: audio carry pin exceeds previous window valid span");
@@ -614,7 +619,7 @@ void copy_carry_d2d(const Buffers& b, const WindowContext& ctx, const ContextWin
                                  b.denoised + std::size_t(src_v) * ctx.hw, pitch, width, latent_channels,
                                  cudaMemcpyDeviceToDevice, stream));
   }
-  if (!ctx.audio_forced && ctx.win_a_floats > 0 && !win.pin_audio.empty()) {
+  if (win.quiet_audio.empty() && !ctx.audio_forced && ctx.win_a_floats > 0 && !win.pin_audio.empty()) {
     const int src_a = (win.audio_begin + win.pin_audio.begin) - prev.audio_begin;
     const std::size_t pitch = std::size_t(ctx.win_audio_t) * sizeof(float);
     const std::size_t width = std::size_t(win.pin_audio.len()) * sizeof(float);
@@ -656,7 +661,11 @@ void upload_phase1_window(const Buffers& b, const Request& base, std::span<const
       CUDA_CHECK(cudaMemsetAsync(b.latents.clean, 0, ctx.win_v_floats * sizeof(float), stream));
     }
     if (ctx.win_a_floats > 0) {
-      if ((ctx.audio_forced || ctx.has_audio_mask) && base.clean_audio.size() >= ctx.total_a_floats) {
+      if (!win.quiet_audio.empty()) {
+        std::copy(win.quiet_audio.begin(), win.quiet_audio.end(), st.clean_a);
+        CUDA_CHECK(cudaMemcpyAsync(b.latents.clean + ctx.win_v_floats, st.clean_a, ctx.win_a_floats * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+      } else if ((ctx.audio_forced || ctx.has_audio_mask) && base.clean_audio.size() >= ctx.total_a_floats) {
         copy_audio(base.clean_audio.data(), base.audio_t, win.audio_begin, st.clean_a, ctx.win_audio_t, 0, ctx.win_audio_t);
         CUDA_CHECK(cudaMemcpyAsync(b.latents.clean + ctx.win_v_floats, st.clean_a, ctx.win_a_floats * sizeof(float),
                                    cudaMemcpyHostToDevice, stream));
@@ -770,8 +779,10 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
                               WindowProgress& wp, Result& result, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const bool need_step_noise = noise_count(base.sampler, base.sigmas) > 0;
+  const bool live = !windows.back().quiet_audio.empty();
+  if (live) result.window_audio.resize(windows.size(), std::vector<float>(ctx.win_a_floats));
   SeqStaging st(ctx.win_v_floats, ctx.win_a_floats, b.latents.mask != nullptr, ctx.has_video_mask,
-                ctx.audio_forced || ctx.has_audio_mask, ctx.tail_cond_v, ctx.tail_cond_a, need_step_noise);
+                live || ctx.audio_forced || ctx.has_audio_mask, ctx.tail_cond_v, ctx.tail_cond_a, need_step_noise);
   gpu::StreamSyncGuard stream_guard{stream};
 
   SeqState out{std::vector<float>(ctx.total_v_floats, 0.f),
@@ -808,7 +819,8 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
     const int commit_v = !win.pin_video.empty() ? win.pin_video.end : std::clamp(owned_v - win.video_begin, 0, ctx.win_t);
     const int own_v = ctx.win_t - commit_v;
     const int commit_a = !win.pin_audio.empty() ? win.pin_audio.end : std::clamp(owned_a - win.audio_begin, 0, ctx.win_audio_t);
-    const int own_a = ctx.win_audio_t - commit_a;
+    const int download_a = live ? 0 : commit_a;
+    const int own_a = ctx.win_audio_t - download_a;
     if (win.pin_video.end > commit_v || win.pin_audio.end > commit_a)
       throw std::runtime_error("sampler: carry pin exceeds sequential commit frontier");
     if (own_v > 0) {
@@ -819,7 +831,7 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
     }
     if (!ctx.audio_forced && ctx.win_a_floats > 0 && own_a > 0) {
       const std::size_t dst_p = std::size_t(own_a) * sizeof(float);
-      CUDA_CHECK(cudaMemcpy2DAsync(st.x_a, dst_p, b.x + ctx.win_v_floats + commit_a,
+      CUDA_CHECK(cudaMemcpy2DAsync(st.x_a, dst_p, b.x + ctx.win_v_floats + download_a,
                                    std::size_t(ctx.win_audio_t) * sizeof(float), dst_p, audio_in * audio_streams,
                                    cudaMemcpyDeviceToHost, stream));
     }
@@ -834,7 +846,9 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
       }
     }
     if (own_v > 0) copy_video(st.x_v, own_v, 0, out.video.data(), base.video_t, win.video_begin + commit_v, own_v, ctx.hw);
-    if (!ctx.audio_forced && ctx.win_a_floats > 0 && own_a > 0)
+    if (live)
+      std::copy_n(st.x_a, ctx.win_a_floats, result.window_audio[wi].begin());
+    else if (!ctx.audio_forced && ctx.win_a_floats > 0 && own_a > 0)
       copy_audio(st.x_a, own_a, 0, out.audio.data(), base.audio_t, win.audio_begin + commit_a, own_a);
     owned_v = std::max(owned_v, win.video_begin + ctx.win_t);
     owned_a = std::max(owned_a, win.audio_begin + ctx.win_audio_t);
@@ -1144,6 +1158,15 @@ plan::Settings windowed_attention(plan::Settings attention) noexcept {
   attention.ref_cache_mask = 0;
   attention.step_cache = plan::StepCache::off;
   return attention;
+}
+
+Result live_window(const Result& src, const Request& base, const ContextWindow& win, std::size_t index) {
+  Result clip;
+  const int hw = base.video_h * base.video_w;
+  clip.video.resize(std::size_t(latent_channels) * win.video_len * hw);
+  copy_video(src.video.data(), base.video_t, win.video_begin, clip.video.data(), win.video_len, 0, win.video_len, hw);
+  clip.audio = src.window_audio.at(index);
+  return clip;
 }
 
 Request make_window_request(const Request& base, const ContextWindow& win) {

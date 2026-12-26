@@ -367,7 +367,7 @@ bool has_any_key(const Safetensors& st, std::initializer_list<std::string_view> 
 void attach_dit_progress(model::Model& model, RenderState& s, model::Progress& dit_progress, int packed_rows, int steps) {
   if (!s.relay.fn && !s.relay.cancel) return;
   auto& b = s.relay.base;
-  b.steps = steps, b.frames = vae::Decoder::output_frames(s.request.video_t);
+  b.steps = steps, b.frames = s.live_frames ? s.live_frames : vae::Decoder::output_frames(s.request.video_t);
   b.width = s.request.video_w * 16, b.height = s.request.video_h * 16;
   b.video_t = s.request.video_t, b.video_h = s.request.video_h, b.video_w = s.request.video_w;
   b.packed_rows = packed_rows, b.resident_blocks = model.resident_blocks, b.stream_bytes = streamed_bytes(model);
@@ -403,7 +403,7 @@ void emit_summary(const model::Model& model, const h3_inputs& in, RenderState& s
                               s.prompt_ms, s.sheet_ms, s.keyframe_ms, s.guide_ms, s.sound_ms, out.pack_ms,
                               out.restore_ms, out.sample_ms, out.decode_ms));
   if (s.relay.fn) s.relay.base.dit_ms = dit_ms, s.relay.emit(H3_STAGE_DONE, total_ms);
-  const int frames = vae::Decoder::output_frames(s.request.video_t);
+  const int frames = s.live_frames ? s.live_frames : vae::Decoder::output_frames(s.request.video_t);
   engine::RenderLine line{.name = s.name, .output_s = frames <= 1 ? 0.0 : frames / 24.0,
                           .megapixels = double(s.request.video_h) * 16 * s.request.video_w * 16 / (1024.0 * 1024.0),
                           .total_s = total_ms / 1000.0, .dit_s = dit_ms / 1000.0, .frames = frames};
@@ -607,6 +607,7 @@ class H3Pipeline final : public engine::Pipeline {
     out.audio = std::move(decoded.audio), out.audio_rate = decoded.audio_rate;
     out.latent = std::move(dit_result.video), out.latent_c = model::latent_channels;
     out.latent_t = s.request.video_t, out.latent_h = s.request.video_h, out.latent_w = s.request.video_w;
+    if (s.live_frames) continuation::trim_live_latent(out.latent, out.latent_t, s.live_frames);
     out.step_ms = std::move(dit_result.step_ms);
 
     const double dit_ms = dit_result.refiner_ms + std::accumulate(out.step_ms.begin(), out.step_ms.end(), 0.0);
@@ -891,8 +892,21 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Decoded decoded;
     {
       perf::Range nvtx_vae("vae_decode");
-      decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
-                              s.eff_pack.audio_window);
+      if (s.live_frames) {
+        model::Request clip;
+        clip.video_h = s.request.video_h, clip.video_w = s.request.video_w;
+        clip.audio_scale = s.request.audio_scale;
+        for (std::size_t i = 0; i < s.ctx_windows.size(); ++i) {
+          const auto& w = s.ctx_windows[i];
+          clip.video_t = w.video_len, clip.audio_t = w.audio_len;
+          const auto part = model::live_window(dit_res, s.request, w, i);
+          const auto frames = codecs.decode(part, clip, s.eff, s.geometry, model_.arena, stream, engine::AudioMode::generate);
+          continuation::append_live(decoded, frames, s.live_frames);
+        }
+      } else {
+        decoded = codecs.decode(dit_res, s.request, s.eff, s.geometry, model_.arena, stream, s.eff_pack.audio_mode,
+                                s.eff_pack.audio_window);
+      }
     }
     models::h3::composite_canvas(s.canvas, options_.mask, decoded);
     out.decode_ms = since_ms(mark);

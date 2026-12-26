@@ -75,6 +75,7 @@ void strip_audio(RenderState& s) {
 std::string format_window_blend(const engine::WindowBlend& b) {
   switch (b.mode) {
     case engine::WindowBlendMode::auto_: return "auto";
+    case engine::WindowBlendMode::h3live: return "h3live";
     case engine::WindowBlendMode::average: return "average";
     case engine::WindowBlendMode::pin: return b.carry_frames > 0 ? std::format("pin:{}", b.carry_frames) : "pin";
     case engine::WindowBlendMode::warmup:
@@ -335,10 +336,10 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
   const engine::Encoded* src_encoded = &cond.source();
-  if (s.canvas.active || !s.refmod_blocks.empty()) {
+  if (s.live_frames || s.canvas.active || !s.refmod_blocks.empty()) {
     augmented = cond.source();
     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
-    if (augmented->canvas.quiet_prefix_frames && s.geometry.audio_t > 0 &&
+    if ((s.live_frames || augmented->canvas.quiet_prefix_frames) && s.geometry.audio_t > 0 &&
         s.eff_pack.audio_mode == engine::AudioMode::generate) {
       // A zero latent decodes to noise. Encode actual silence, without
       // adding a voice reference or changing the cached conditioning.
@@ -412,6 +413,19 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
                              w.audio_begin, w.audio_len, w.video_weights, w.audio_weights,
                              std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio,
                              engine::audio_release_ticks(s.window_schedule, pins[wi].audio.len())});
+  }
+  if (s.live_frames) {
+    const auto quiet = engine::quiet_canvas(src_encoded->sound.target, s.ctx_windows.front().audio_len,
+                                            engine::live_ticks, s.wpacked.base_request.audio_scale);
+    for (std::size_t i = 1; i < s.ctx_windows.size(); ++i) {
+      auto& w = s.ctx_windows[i];
+      if (w.pin_video != model::PinSpan{0, engine::live_history})
+        throw std::runtime_error("h3live needs exactly seven history tokens");
+      w.pin_audio = {0, engine::live_ticks};
+      w.quiet_audio = quiet;
+    }
+    log("h3live", std::format("windows={} frozen_steps={} quiet_ticks={} trim={} output_frames={}",
+        s.ctx_windows.size(), engine::live_history, engine::live_ticks, engine::live_overlap, s.live_frames));
   }
   if (opts.window_drop_tail && s.window_schedule.seq_steps < steps) {
     for (std::size_t i = 1; i < s.ctx_windows.size(); ++i) {
@@ -508,6 +522,15 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     for (std::size_t i = 0; i < std::min(sheets.size(), s.eff_pack.pins.size()); ++i)
       if (s.eff_pack.pins[i] >= 0) s.keyframes.pinned.push_back(sheets[i]);
   }
+  if (opts.window_blend.mode == engine::WindowBlendMode::h3live) {
+    if ((opts.window_overlap && opts.window_overlap != engine::live_overlap) || opts.window_drop_tail ||
+        opts.seam_audio || s.eff_pack.audio_mode != engine::AudioMode::generate || s.canvas.active ||
+        !s.keyframes.empty() || !engine::input_guides(s.eff).empty() || !opts.context_latent.empty() ||
+        !opts.save_latent.empty() || !opts.dwd_adapter.empty())
+      throw std::runtime_error("h3live requires generated audio, 22-frame overlap and no other handoff, guides or masks");
+    s.live_frames = s.eff.frames;
+    s.eff.frames = engine::live_extent(s.live_frames, opts.window_frames);
+  }
   s.geometry = engine::geometry(s.eff, s.eff_pack, s.keyframes.empty() ? nullptr : &s.keyframes);
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = engine::AudioMode::none;
@@ -515,7 +538,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   }
   const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
   s.wplan = engine::plan_windows(
-      s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
+      s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames,
+      s.live_frames ? engine::live_overlap : opts.window_overlap,
       [&](int win_t) -> engine::WindowFit {
         const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
@@ -537,7 +561,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .window_blend = opts.window_blend,
        .steps = steps});
   if (s.relay.fn) {
-    s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
+    s.relay.base.frames = s.live_frames ? s.live_frames : s.geometry.frames;
+    s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
     s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16,
     s.relay.base.video_w = s.geometry.width / 16;
     s.relay.emit(H3_STAGE_ENCODE_START);

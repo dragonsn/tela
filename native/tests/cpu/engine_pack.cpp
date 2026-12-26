@@ -78,6 +78,40 @@ void expect_stats(const char* name, const std::vector<float>& noise, double mean
 int main() {
   return check::run("engine_pack", [] {
     {
+      check::require(engine::live_extent(2880, 124) == 2980 && engine::live_extent(260, 141) == 260,
+                     "fixed stride even for short last live window");
+      const auto plan = engine::plan_windows(877, 4967, 0, 124, 22);
+      const auto schedule = engine::resolve_window_schedule({engine::WindowBlendMode::h3live}, 4, false);
+      const auto pins = engine::plan_window_pins(plan, schedule);
+      check::require(pins.size() == 29 && pins.front().video.empty() && schedule.seq_steps == 4, "live schedule");
+      for (std::size_t i = 1; i < pins.size(); ++i)
+        check::require(pins[i].video == model::PinSpan{0, 7} &&
+                       plan.windows[i].video_begin == plan.windows[i - 1].video_begin + 30, "live tail per window");
+      engine::AudioTrack quiet;
+      quiet.steps = 40;
+      quiet.latent.resize(40 * model::audio_in * model::audio_streams);
+      std::iota(quiet.latent.begin(), quiet.latent.end(), 1.f);
+      const auto clean = engine::quiet_canvas(quiet, 207, 37, 2.f);
+      check::require(clean[0] == 2 && clean[36] == 74 && clean[37] == 0 && clean[207] == 82, "quiet lane pitch and scale");
+      check::require(!check::error_of([&] { engine::quiet_canvas(quiet, 207, 41, 1.f); }).empty(), "short silence");
+      engine::Decoded clip, output;
+      int t = 877;
+      std::vector<float> video(model::latent_channels * t);
+      std::iota(video.begin(), video.end(), 0.f);
+      continuation::trim_live_latent(video, t, 2880);
+      check::require(t == 852 && video.size() == model::latent_channels * 852 && video[852] == 877.f &&
+                     video.back() == (model::latent_channels - 1) * 877 + 851, "remove padded future from every channel");
+      clip.frame_count = 124, clip.width = clip.height = 1, clip.audio_rate = 32000;
+      clip.frames.resize(124 * 3);
+      clip.audio.resize(165333 * 2);
+      clip.frames[22 * 3] = 42;
+      clip.audio[29333 * 2] = 1.f;
+      for (int i = 0; i < 29; ++i) continuation::append_live(output, clip, 2880);
+      check::require(output.frames[124 * 3] == 42 && output.audio[165333 * 2] == 1.f &&
+                     output.frames[2878 * 3] == 42 && output.frame_count == 2880 &&
+                     output.audio.size() == 120 * 32000 * 2, "live trim once and keep exact stereo duration");
+    }
+    {
       const check::ScratchDir tmp("latent_chain");
       const auto path = tmp.dir / "clip.safetensors";
       model::Request r;

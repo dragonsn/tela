@@ -78,6 +78,7 @@ struct Request {
 
 struct Result {
   std::vector<float> video, audio;
+  std::vector<std::vector<float>> window_audio;
   double refiner_ms = 0;
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;

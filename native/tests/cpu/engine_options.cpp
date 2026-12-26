@@ -665,6 +665,7 @@ int main() {
       using engine::WindowBlend;
       using engine::WindowBlendMode;
       require(base.window_blend == WindowBlend{WindowBlendMode::auto_, -1, 0} &&
+                  parse({"window-blend=h3live"}).window_blend == WindowBlend{WindowBlendMode::h3live, -1, 0} &&
                   parse({"window-blend=pin"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
                   parse({"window-blend=pin:full"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
                   parse({"window-blend=pin:auto"}).window_blend == WindowBlend{WindowBlendMode::pin, -1, 0} &&
