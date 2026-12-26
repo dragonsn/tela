@@ -678,6 +678,18 @@ void test_chinese_shots_inline_and_ref_help() {
   }
 
   {
+    const auto board = nlohmann::json::array({{{"prompt", cn_single}}, {{"prompt", cn_single}, {"chain", "latent"}}});
+    const auto [code, out] = run_tela(bin, {"render", "--shots", board.dump(), "--models", models_utf8,
+                                            "--window-drop-tail", "17", "--window-audio-context", "seam",
+                                            "--window-audio-release", "0", "--save-latent", "final.safetensors", "--dry-run"});
+    require(code == 0 && nlohmann::json::parse(out).at("shots").at(1).at("chain") == "latent",
+            "latent chain dry run failed: " + out);
+    const auto invalid = nlohmann::json::array({board.at(1)});
+    require(run_tela(bin, {"render", "--shots", invalid.dump(), "--models", models_utf8, "--dry-run"}).first != 0,
+            "first shot cannot chain latents");
+  }
+
+  {
     const std::string inline_shots =
         nlohmann::json::array({{{"prompt", cn_single}, {"frames", 25}, {"seed", 1}}}).dump();
     const auto [code, out] =

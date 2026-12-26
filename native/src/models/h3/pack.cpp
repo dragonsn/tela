@@ -804,6 +804,10 @@ int window_pixel_frames(int latent_t) {
   return (latent_t - 2) / 5 * 17 + 5;
 }
 
+int audio_release_ticks(const WindowSchedule& schedule, int held) {
+  return int(std::clamp(std::nearbyint(schedule.release_frames * k_frame_rescale), 0., double(held)));
+}
+
 int window_audio_ticks(int latent_t) {
   return int(std::nearbyint(double(window_pixel_frames(latent_t)) * k_frame_rescale));
 }
@@ -1023,21 +1027,32 @@ WindowPlan plan_windows(int total_video_t, int total_audio_t, int total_ref_audi
 }
 
 std::vector<WindowPins> plan_window_pins(const WindowPlan& plan, const WindowSchedule& schedule) {
+  const int drop = schedule.drop_frames / 17 * 5;
+  if (schedule.seq_steps == 0 && (drop || schedule.release_frames >= 0))
+    throw std::runtime_error("window tail drop and seam audio require pin or warmup");
   std::vector<WindowPins> pins(plan.windows.size());
   int owned_v = 0, owned_a = 0;
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi) {
     const Window& w = plan.windows[wi];
     if (schedule.seq_steps > 0 && wi > 0) {
       const int held_v = std::clamp(owned_v - w.video_begin, 0, w.video_len - 1);
+      if (drop && held_v < 2)
+        throw std::runtime_error("--window-drop-tail must leave at least 5 frames of overlap");
       pins[wi].video = model::carry_span(held_v, schedule.carry_tokens > 0 ? schedule.carry_tokens : held_v);
       if (w.audio_len > 0) {
         const int held_a = std::clamp(owned_a - w.audio_begin, 0, w.audio_len - 1);
-        const int carry_a = schedule.carry_tokens > 0 ? window_audio_ticks(pins[wi].video.len()) : held_a;
+        if (drop && !held_a) throw std::runtime_error("--window-drop-tail leaves no audio overlap");
+        const int carry_a = schedule.release_frames < 0 && schedule.carry_tokens > 0
+                                ? window_audio_ticks(pins[wi].video.len()) : held_a;
         pins[wi].audio = model::carry_span(held_a, carry_a);
       }
     }
-    owned_v = std::max(owned_v, w.video_begin + w.video_len);
-    owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
+    owned_v = w.video_begin + w.video_len - drop;
+    owned_a = w.audio_begin + w.audio_len;
+    if (drop && w.audio_len > 0 && wi + 1 < plan.windows.size()) {
+      if (drop >= w.video_len) throw std::runtime_error("--window-drop-tail exceeds window length");
+      owned_a = w.audio_begin + window_audio_ticks(w.video_len - drop);
+    }
   }
   return pins;
 }

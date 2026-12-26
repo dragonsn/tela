@@ -48,6 +48,8 @@ struct WindowPackContext {
 struct WindowSchedule {
   int seq_steps = 0;
   int carry_tokens = 0;
+  int drop_frames = 0;
+  int release_frames = -1;  // Negative retains the original audio carry policy.
 };
 
 int snap_window_tokens(int frames);
@@ -56,6 +58,7 @@ WindowSchedule resolve_window_schedule(const WindowBlend& blend, int steps, bool
 
 int window_pixel_frames(int latent_t);
 int window_audio_ticks(int latent_t);
+int audio_release_ticks(const WindowSchedule& schedule, int held);
 
 std::vector<float> pyramid_weights(int len, bool is_first, bool is_last);
 

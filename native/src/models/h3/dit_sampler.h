@@ -49,6 +49,7 @@ struct ContextWindow {
   std::vector<__nv_bfloat16> text;
   PinSpan pin_video;
   PinSpan pin_audio;
+  int audio_release = 0;
 };
 
 plan::Settings windowed_attention(plan::Settings attention) noexcept;

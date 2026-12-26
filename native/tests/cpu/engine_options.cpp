@@ -986,6 +986,9 @@ int main() {
         expect_rejected("spill-dir=", "spill-dir");
         expect_rejected("window-frames=-1", "window-frames");
         expect_rejected("window-frames=abc", "window-frames");
+        expect_rejected("window-drop-tail=16", "window-drop-tail");
+        expect_rejected("window-audio-release=-1", "window-audio-release");
+        expect_rejected("window-audio-context=invalid", "window-audio-context");
         expect_rejected("window-overlap=-5", "window-overlap");
         expect_rejected("window-rope=middle", "window-rope");
       }

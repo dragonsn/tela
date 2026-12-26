@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "models/h3/continuation.h"
 #include "models/h3/pack.h"
 #include "models/h3/request.h"
 
@@ -76,6 +77,35 @@ void expect_stats(const char* name, const std::vector<float>& noise, double mean
 
 int main() {
   return check::run("engine_pack", [] {
+    {
+      const check::ScratchDir tmp("latent_chain");
+      const auto path = tmp.dir / "clip.safetensors";
+      model::Request r;
+      r.video_t = 12, r.video_h = 2, r.video_w = 2, r.audio_t = 65, r.audio_scale = 2.f;
+      r.sigmas = {1.f, 0.f};
+      r.clean_video.resize(model::latent_channels * 48);
+      r.clean_audio.resize(model::audio_in * model::audio_streams * 65);
+      model::Result result;
+      result.video.resize(r.clean_video.size());
+      result.audio.resize(r.clean_audio.size());
+      std::iota(result.video.begin(), result.video.end(), 1.f);
+      std::iota(result.audio.begin(), result.audio.end(), 1.f);
+      continuation::save(path, r, result, 42);
+      auto wrong = r;
+      wrong.video_h = 4;
+      check::require(!check::error_of([&] { continuation::load(path, wrong); }).empty(), "reject mismatched geometry");
+      r.audio_scale = 1.f;
+      continuation::load(path, r);
+      check::require(r.clean_video[48] == result.video[68] && r.mask_video[27] == 0 && r.mask_video[28] == 1 &&
+                     r.clean_audio[65] == result.audio[93] / 2 && r.mask_audio[36] == 0 && r.mask_audio[37] == 1,
+                     "safetensors tail round trip across channels and audio scales");
+      engine::Decoded d;
+      d.width = d.height = 1, d.frame_count = 39, d.audio_rate = 24000;
+      d.frames.resize(39 * 3);
+      d.audio.resize(39 * 2000);
+      continuation::trim(d);
+      check::require(d.frame_count == 17 && d.frames.size() == 51 && d.audio.size() == 34000, "trim history once");
+    }
     {
       auto pos_of = [](const layout::Layout& lay, int row) -> std::array<double, 3> {
         const double* p = lay.positions.data() + std::size_t(lay.engine_row[row]) * 3;
@@ -396,6 +426,14 @@ int main() {
           owned_v = std::max(owned_v, w.video_begin + w.video_len);
           owned_a = std::max(owned_a, w.audio_begin + w.audio_len);
         }
+        const auto chain = engine::plan_windows(32, 178, 0, 56, 22);
+        const auto held = engine::plan_window_pins(chain, {4, 2, 17, 12});
+        check::require(held.size() == 3 && held[1].video.end == 2 && held[2].video.end == 7 &&
+                       held[1].audio.end == 8 && held[2].audio.begin == 0 && held[2].audio.end == 37,
+                       "drop one cycle before the short final stride, retain full audio history");
+        check::require(engine::audio_release_ticks({4, 2, 17, 12}, 37) == 20 &&
+                       engine::audio_release_ticks({4, 2, 17, 12}, 8) == 8 &&
+                       engine::audio_release_ticks({4, 2, 17, 0}, 8) == 0, "bounded seam handover");
         const auto avg_pins = engine::plan_window_pins(wp, {0, carry_tok});
         for (const auto& p : avg_pins)
           check::require(p.video == model::PinSpan{} && p.audio == model::PinSpan{}, "seq_steps==0 yields empty pins");

@@ -342,6 +342,7 @@ add_library(h3_h3_pipeline STATIC
   src/models/h3/options.cpp
   src/models/h3/geometry.cpp
   src/models/h3/pack.cpp
+  src/models/h3/continuation.cpp
   src/models/h3/request.cpp
   src/models/h3/cache.cpp
   src/models/h3/codecs.cpp

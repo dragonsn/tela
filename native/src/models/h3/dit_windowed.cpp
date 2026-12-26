@@ -134,6 +134,13 @@ void fill_window_masks(const Request& base, const ContextWindow& win, bool with_
     r.mask_audio.assign(af, 1.f);
   }
 
+  if (!audio_forced && has_a_pin && win.audio_release > 0) {
+    const int n = std::min(win.audio_release, pa.len());
+    for (int lane = 0; lane < audio_in * audio_streams; ++lane)
+      for (int i = 0; i < n; ++i)
+        r.mask_audio[std::size_t(lane) * r.audio_t + pa.end - n + i] = float(i + 1) / float(n + 1);
+  }
+
   const PinSpan pv = with_pins ? win.pin_video : PinSpan{};
   const bool has_v_pin = !pv.empty() && pv.begin >= 0 && pv.end < r.video_t;
   if (!base.mask_video.empty() && base.mask_video.size() >= base_vf && base_vf > 0) {
@@ -798,9 +805,9 @@ SeqState run_sequential_phase(Model& model, const Request& base, std::span<const
       copy_qkv_stats_branch0_d2h(b, qkv_bank, wi, stream);
     }
 
-    const int commit_v = std::clamp(owned_v - win.video_begin, 0, ctx.win_t);
+    const int commit_v = !win.pin_video.empty() ? win.pin_video.end : std::clamp(owned_v - win.video_begin, 0, ctx.win_t);
     const int own_v = ctx.win_t - commit_v;
-    const int commit_a = ctx.win_audio_t > 0 ? std::clamp(owned_a - win.audio_begin, 0, ctx.win_audio_t) : 0;
+    const int commit_a = !win.pin_audio.empty() ? win.pin_audio.end : std::clamp(owned_a - win.audio_begin, 0, ctx.win_audio_t);
     const int own_a = ctx.win_audio_t - commit_a;
     if (win.pin_video.end > commit_v || win.pin_audio.end > commit_a)
       throw std::runtime_error("sampler: carry pin exceeds sequential commit frontier");

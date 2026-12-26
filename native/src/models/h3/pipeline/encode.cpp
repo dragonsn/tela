@@ -373,6 +373,12 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   s.wpacked.base_request.dwd_adapter = opts.dwd_adapter;
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
   s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
+  s.window_schedule.drop_frames = opts.window_drop_tail;
+  if (opts.seam_audio) {
+    if (s.eff_pack.audio_mode != engine::AudioMode::generate)
+      throw std::runtime_error("--window-audio-context seam requires --audio generate");
+    s.window_schedule.release_frames = opts.window_audio_release;
+  }
   const std::string blend_label = format_window_blend(opts.window_blend);
   const int carry_tok = s.window_schedule.seq_steps <= 0
                             ? 0
@@ -404,7 +410,26 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
     s.ctx_windows.push_back({std::move(s.wpacked.windows[wi].layout), std::move(s.wpacked.windows[wi].cond_video),
                              std::move(s.wpacked.windows[wi].cond_audio), w.video_begin, w.video_len,
                              w.audio_begin, w.audio_len, w.video_weights, w.audio_weights,
-                             std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio});
+                             std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio,
+                             engine::audio_release_ticks(s.window_schedule, pins[wi].audio.len())});
+  }
+  if (opts.window_drop_tail && s.window_schedule.seq_steps < steps) {
+    for (std::size_t i = 1; i < s.ctx_windows.size(); ++i) {
+      auto& prev = s.ctx_windows[i - 1];
+      const auto& next = s.ctx_windows[i];
+      const int keep_v = next.video_begin + next.pin_video.end - prev.video_begin;
+      const int keep_a = next.audio_begin + next.pin_audio.end - prev.audio_begin;
+      std::fill(prev.video_weights.begin() + keep_v, prev.video_weights.end(), 0.f);
+      std::fill(prev.audio_weights.begin() + keep_a, prev.audio_weights.end(), 0.f);
+    }
+  }
+  if (opts.window_drop_tail || opts.seam_audio) {
+    for (std::size_t i = 1; i < s.ctx_windows.size(); ++i) {
+      const auto& w = s.ctx_windows[i];
+      log("window_join", std::format("window={} frame={} audio_tick={} held_v={} held_a={} release_ticks={}",
+          i + 1, engine::window_pixel_frames(w.video_begin + w.pin_video.end), w.audio_begin + w.pin_audio.end,
+          w.pin_video.len(), w.pin_audio.len(), w.audio_release));
+    }
   }
   const auto& br = s.wpacked.base_request;
   s.request.video_t = br.video_t, s.request.video_h = br.video_h, s.request.video_w = br.video_w;

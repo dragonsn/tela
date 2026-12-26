@@ -14,6 +14,7 @@
 #include "lora/lora.h"
 #include "models/common/sampler.h"
 #include "models/common/vram.h"
+#include "models/h3/continuation.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/hessian_h3.h"
@@ -524,6 +525,12 @@ class H3Pipeline final : public engine::Pipeline {
       }
     }
 
+    auto& latent_request = s.wplan.is_windowed() ? s.wpacked.base_request : s.request;
+    if (!options_.context_latent.empty() || !options_.save_latent.empty()) {
+      if (in.request || s.eff_pack.audio_mode != engine::AudioMode::generate)
+        throw std::runtime_error("latent chaining requires --audio generate and normal rendering");
+      if (!options_.context_latent.empty()) continuation::load(options_.context_latent, latent_request);
+    }
     engine::Codecs::PrefetchGuard prep_guard;
     if (!in.request) {
       std::vector<engine::Stage> stages;
@@ -588,6 +595,8 @@ class H3Pipeline final : public engine::Pipeline {
     }
     engine::Decoded decoded;
     if (!in.request) decoded = decode_outputs(s, dit_result, stream, out);
+    if (!options_.context_latent.empty()) continuation::trim(decoded);
+    if (!options_.save_latent.empty()) continuation::save(options_.save_latent, latent_request, dit_result, s.eff.seed);
 
     out.peak_bytes = std::max(s.dit_peak_bytes, model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity());
     if (!options_.is_oneshot && model_.profile.residency == gpu::Residency::park) park_heaps(model_, stream);

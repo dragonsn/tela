@@ -256,10 +256,22 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.dwd_adapter, key, value);
   } else if (key == "plato-key") {
     set_opt_path(options.plato_key, key, value);
+  } else if (key == "save-latent") {
+    set_opt_path(options.save_latent, key, value);
+  } else if (key == "context-latent") {
+    set_opt_path(options.context_latent, key, value);
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
     options.window_overlap = parse_nonneg_int(key, value);
+  } else if (key == "window-drop-tail") {
+    options.window_drop_tail = parse_nonneg_int(key, value);
+    if (options.window_drop_tail % 17) fail(key, value, "expected zero or a multiple of 17 frames");
+  } else if (key == "window-audio-context") {
+    if (value != "seam" && value != "default") fail(key, value, "expected default or seam");
+    options.seam_audio = value == "seam";
+  } else if (key == "window-audio-release") {
+    options.window_audio_release = parse_nonneg_int(key, value);
   } else if (key == "window-rope") {
     const std::string mode = ascii_lower(value);
     if (mode == "local" || mode == "global") options.is_window_rope_global = (mode == "global");
@@ -430,8 +442,13 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
+      {"save-latent", K::host_path, H::deny},
+      {"context-latent", K::host_path, H::deny},
       {"window-frames", K::integer, H::allow},
       {"window-overlap", K::integer, H::allow},
+      {"window-drop-tail", K::integer, H::allow},
+      {"window-audio-context", K::text, H::allow},
+      {"window-audio-release", K::integer, H::allow},
       {"window-rope", K::text, H::allow},
       {"window-blend", K::text, H::allow},
       {"audio", K::text, H::allow},

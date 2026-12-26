@@ -44,8 +44,12 @@ struct Options : engine::Options {
   bool is_vae_encode_int8 = true;
   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
+  std::filesystem::path save_latent, context_latent;
   int window_frames = 0;
   int window_overlap = 0;
+  int window_drop_tail = 0;
+  bool seam_audio = false;
+  int window_audio_release = 12;
   bool is_window_rope_global = false;
   engine::WindowBlend window_blend{};
   std::filesystem::path dwd_adapter;

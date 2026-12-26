@@ -43,6 +43,7 @@ struct ShotEntry {
   RefBundle refs;
   bool has_refs = false;
   std::optional<bool> chain;
+  bool latent = false;
   bool has_seed = false;
   bool has_cfg = false;
 };
@@ -235,6 +236,13 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
       throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " is missing a string 'prompt'");
     nlohmann::json spec_obj = obj;
     ShotEntry entry;
+    if (spec_obj.contains("chain") && spec_obj["chain"] == "latent") {
+      if (i == 0 || spec_obj.contains("continue") || spec_obj.contains("first_frame") || spec_obj.contains("first-frame"))
+        throw std::runtime_error("--shots: latent chain requires a previous shot and no first frame or continue");
+      entry.latent = true;
+      entry.chain = false;
+      spec_obj.erase("chain");
+    }
     if (spec_obj.contains("chain") && spec_obj["chain"].is_boolean()) {
       entry.chain = spec_obj["chain"].get<bool>();
       spec_obj.erase("chain");
@@ -247,6 +255,9 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
     entry.has_seed = spec_obj.contains("seed") && !spec_obj["seed"].is_null();
     entry.has_cfg = spec_obj.contains("cfg") && !spec_obj["cfg"].is_null();
     parse_spec_json(spec_obj, entry.spec, SpecPolicy::local_fs, nullptr, nullptr, true);
+    if (!find_option_value(entry.spec.options, "save-latent").empty() ||
+        !find_option_value(entry.spec.options, "context-latent").empty())
+      throw std::runtime_error("--shots: pass latent paths on the command line and use chain=latent between shots");
     if (entry.spec.frames > 0 && entry.spec.seconds)
       throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " cannot set both 'frames' and 'seconds'");
     entry.refs = parse_refs(entry.spec.refs);
@@ -381,7 +392,8 @@ void run_dry_run(const RenderCli& cli) {
       if (shot.spec.seconds) item["seconds"] = *shot.spec.seconds;
       if (shot.has_seed) item["seed"] = shot.spec.seed;
       if (shot.has_cfg) item["cfg"] = shot.spec.cfg;
-      if (shot.chain) item["chain"] = *shot.chain;
+      if (shot.latent) item["chain"] = "latent";
+      else if (shot.chain) item["chain"] = *shot.chain;
       shot_plans.push_back(std::move(item));
     }
     plan["shots"] = std::move(shot_plans);
@@ -725,6 +737,9 @@ void run_shots(const RenderCli& cli) {
 
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
+  const auto save = find_option_value(cli.spec.options, "save-latent");
+  const auto context = find_option_value(cli.spec.options, "context-latent");
+  const auto latent_path = [&](std::size_t index) { return (tmp_dir / (std::to_string(index) + ".safetensors")).string(); };
   fs::path prev_last_frame;
   int final_w = cli.spec.width, final_h = cli.spec.height, total_frames = 0;
 
@@ -737,6 +752,11 @@ void run_shots(const RenderCli& cli) {
       delta.push_back(ff_key + "=" + ff);
     }
     if (!lf_key.empty()) delta.push_back(lf_key + "=" + sf.last);
+    const bool next_latent = i + 1 < shots.size() && shots[i + 1].latent;
+    if (next_latent || !save.empty() || (i && sh.latent))
+      delta.push_back("save-latent=" + (next_latent ? latent_path(i) : i + 1 == shots.size() && !save.empty() ? save : "off"));
+    if (sh.latent || (i && (shots[i - 1].latent || !context.empty())))
+      delta.push_back("context-latent=" + (sh.latent ? latent_path(i - 1) : "off"));
     engine.set(delta);
 
     const int eff_frames =
@@ -761,7 +781,7 @@ void run_shots(const RenderCli& cli) {
     engine::write_clip(out, shot_mp4, cli.spec.video_encode, out_spec_v.fps > 0.f ? double(out_spec_v.fps) : shot_fps);
     shot_mp4s.push_back(shot_mp4);
 
-    if (out.frames && out.frame_count > 0) {
+    if (!next_latent && out.frames && out.frame_count > 0) {
       prev_last_frame = tmp_dir / (label + "_last.png");
       h3_outputs last_view = out;
       last_view.frames = out.frames + std::size_t(out.frame_count - 1) * out.width * out.height * 3;
